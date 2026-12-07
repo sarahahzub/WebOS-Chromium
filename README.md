@@ -140,6 +140,14 @@ Reported working by testers:
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
 
+## New in 1.1.26
+
+- Faster: the browser is built with Chromium's Android arm32 profile (profile-guided optimization, #43, by ViieeS).
+  On an LG C1, Speedometer 3.1 went up 16 % and a Wikipedia page loaded 8 % faster. It uses about 7 MB more memory
+  and 10 MB more storage.
+- On TVs with little memory, the regular cache trim no longer turns into a trim every 30 seconds, also during video
+  (#48).
+
 ## New in 1.1.25
 
 - TV Tools' Screen saver Off now stays on while the browser starts. In 1.1.24 it was off for the first 20-25
