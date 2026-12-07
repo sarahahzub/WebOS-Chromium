@@ -31,7 +31,7 @@ runs:
           $S/container/gen-webos-headers.py $S/container/lib.sh $S/container/tvabi/* ci/Dockerfile | sha256sum | cut -c1-16)
         nh=$( (cat $S/container/build-nss-sdk.sh $S/container/nss/ship-list.txt $S/container/nss/patches/*; \
           grep -E '^(NSS_|NSPR_|SDK_)' $S/config.env) | sha256sum | cut -c1-16)
-        echo "src_key=src-$c151-v1" >> $GITHUB_OUTPUT
+        echo "src_key=src-$c151-v2" >> $GITHUB_OUTPUT   # v2 (#49): the snapshot has the PGO profile; v1 predates it
         echo "tools_key=tools-$c151-$th" >> $GITHUB_OUTPUT
         echo "nss_key=nss-$nh" >> $GITHUB_OUTPUT
         echo "chromium151 $c151, tools $th, nss $nh"
