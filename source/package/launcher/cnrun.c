@@ -11,6 +11,7 @@
 //   VIDEO (renderer)  int64 pts_ms + one access unit          -> NDL_DirectVideoPlay
 //   AUDIO (renderer)  int64 pts_ms + S16LE stereo PCM, or one AAC/Opus frame after AUDIOCFG -> NDL_DirectAudioPlay
 //   AUDIOCFG, VOLUME (renderer) compressed audio, see cn_audiocfg below
+//   HDR   (renderer) PQ/HLG video's colour and mastering display, see cn_hdrcfg below (patch 0077)
 //   CLOSE (renderer)  token                                    -> unload if it is the current stream
 //   GEOM  (viz)       token + video rect in window pixels      -> place the video plane (own exported window)
 //   WINID (browser)   window id Chrome exported from its own window surface -> used for SetWindowId; LSM shows
@@ -48,15 +49,24 @@
 #include "webos-foreign-client-protocol.h"
 
 enum { CN_OPEN = 1, CN_VIDEO = 2, CN_AUDIO = 3, CN_CLOSE = 4, CN_GEOM = 5, CN_SRC = 6, CN_WINID = 7, CN_VSIZE = 8, CN_NOHW = 9,
-       CN_AUDIOCFG = 10, CN_VOLUME = 11 };
+       CN_AUDIOCFG = 10, CN_VOLUME = 11, CN_HDR = 12 };
 struct cn_hdr { uint32_t type, len; };
 struct cn_open { uint64_t token[2]; int32_t codec, width, height, audio_rate, audio_channels; };
 // Compressed audio (patch 0073), only offered when $CN_MEDIA_ES_AUDIO is set (es_setup):
 //   AUDIOCFG (renderer, before its OPEN) cn_audiocfg + codec header: codec 1 AAC (each AUDIO block one frame with
-//            its ADTS header), 2 Opus (one packet; header = OpusHead). LG's buffered player decodes it.
+//            its ADTS header), 2 Opus (one packet; header = OpusHead), 3 AC-3 and 4 E-AC-3 (patch 0076: one or more
+//            sync frames as the demuxer gave them; no header needed). LG's buffered player decodes it.
 //   VOLUME   (renderer) token + float 0..1, the page's volume: PCM was scaled in the renderer, compressed audio can't
 //            be, so LG's player gets it (StarfishMediaAPIs::setVolume).
 struct cn_audiocfg { uint64_t token[2]; int32_t codec, rate, channels, object_type; uint32_t header_len; };
+// HDR (patch 0077), only when $CN_MEDIA_HDR is set (hdr_setup):
+//   HDR (renderer, before its OPEN, or later when the colour changes) cn_hdrcfg: PQ or HLG video's colour code points
+//       (ISO/IEC 23001-8, as in a VUI), and the mastering display and light levels when the stream has them.
+struct cn_hdrcfg {
+  uint64_t token[2];
+  int32_t transfer, primaries, matrix, full_range, has_mdcv, has_clli;
+  float rx, ry, gx, gy, bx, by, wx, wy, max_lum, min_lum, max_cll, max_fall;
+};
 struct cn_geom { uint64_t token[2]; int32_t x, y, w, h; };
 
 typedef struct {
@@ -200,7 +210,7 @@ static void *smp_self;  // NDL's player object while the current stream runs on 
 // "AAC" + aacInfo {channels, format "adts", frequency (kHz), profile}, "OPUS" + opusInfo {channels, sampleRate
 // (kHz), streamHeader (OpusHead, base64)}. media.opts "esaudio=off": PCM as before; "esaudio=aac": AAC only.
 static int es_ok;  // the launcher offers compressed audio (CN_MEDIA_ES_AUDIO set)
-static int es_codecs;  // the codecs it offers, bit (1 << AUDIOCFG codec): 2 AAC, 4 Opus
+static int es_codecs;  // the codecs it offers, bit (1 << AUDIOCFG codec): 2 AAC, 4 Opus, 8 AC-3, 16 E-AC-3
 static struct { uint64_t token[2]; int codec; char info[512]; } es_cfg, es_cur;  // last AUDIOCFG; the current stream's
 static int es_rewritten;  // the current stream's load went to BUFFERSTREAM with es_cur's codec
 static void *es_obj;      // the current stream's player object while it plays compressed audio (for setVolume)
@@ -220,6 +230,10 @@ static void b64(const unsigned char *in, size_t n, char *out, size_t outn) {
   }
   out[o] = 0;
 }
+// LG's names for the AUDIOCFG codecs in a load message's "codec":{"audio":...}
+static const char *es_name(int codec) {
+  return codec == 1 ? "AAC" : codec == 2 ? "OPUS" : codec == 3 ? "AC3" : codec == 4 ? "AC3 PLUS" : "?";
+}
 static void es_audiocfg(const unsigned char *p, uint32_t len) {
   struct cn_audiocfg c;
   if (!es_ok || len < sizeof c) return;
@@ -238,12 +252,20 @@ static void es_audiocfg(const unsigned char *p, uint32_t len) {
     if (hl >= 19 && hl <= 140 && !memcmp(hdr, "OpusHead", 8)) b64(hdr, hl, h64, sizeof h64);
     snprintf(es_cfg.info, sizeof es_cfg.info, ",\"opusInfo\":{\"channels\":%d,\"sampleRate\":%.1f%s%s%s}",
              c.channels, c.rate / 1000.0, h64[0] ? ",\"streamHeader\":\"" : "", h64, h64[0] ? "\"" : "");
+  } else if (c.codec == 3) {
+    // Dolby Digital (patch 0076): LG's player reads rate and channels from the sync frames; Kodi's webOS player sends
+    // "AC3" without an info object (xbmc MediaPipelineWebOS.cpp, facts only)
+    es_cfg.info[0] = 0;
+  } else if (c.codec == 4) {
+    // Dolby Digital Plus: "AC3 PLUS" + ac3PlusInfo {channels, frequency (kHz)}, as Kodi sends it
+    snprintf(es_cfg.info, sizeof es_cfg.info, ",\"ac3PlusInfo\":{\"channels\":%d,\"frequency\":%.1f}",
+             c.channels, c.rate / 1000.0);
   } else {
     L("audio cfg: codec %d unknown", c.codec);
     return;
   }
   es_cfg.codec = c.codec;
-  L("audio cfg: %s %d Hz, %d ch, header %u bytes", c.codec == 1 ? "AAC" : "Opus", c.rate, c.channels, hl);
+  L("audio cfg: %s %d Hz, %d ch, header %u bytes", es_name(c.codec), c.rate, c.channels, hl);
 }
 static void es_apply_volume(const char *why) {
   if (!es_obj || !smp_setvol) return;
@@ -253,6 +275,63 @@ static void es_apply_volume(const char *why) {
   _Bool r = smp_setvol(es_obj, m);
   crumb = prev; crumb_since = prev_since;
   L("smp setVolume %d (%s) = %d", es_vol, why, r);
+}
+// ---- HDR (patch 0077, issue #51) ----
+// LG's buffered player switches the panel to HDR10 or HLG when the decoder finds HDR in the bitstream (HEVC's VUI and
+// SEI) or when it is told: StarfishMediaAPIs::setHdrInfo, right after Load, with {"hdrType", "sei" (mastering display
+// and light levels), "vui" (colour code points)}. VP9 and AV1 carry HDR only in their container, so without this
+// call YouTube's HDR (VP9 profile 2) played as washed-out SDR. Keys and units as Kodi's webOS player sends them
+// (xbmc MediaPipelineWebOS.cpp SetHDR, facts only): primaries in 0.00002 steps in G, B, R order (as HEVC's mastering
+// display SEI), luminance in 0.0001 cd/m2, light levels in cd/m2; webOS 5+ (the only ones here) use "sei"/"vui".
+// Kodi leaves the call out when the stream has no mastering display (some TVs crash on HDR info without one): here
+// such streams get a typical one (BT.2020 primaries, D65, 1000 / 0.005 cd/m2) instead, so VP9 HDR
+// without metadata still switches the panel. media.opts "hdr=off" turns it all off.
+static int hdr_ok;  // the launcher passes HDR on (CN_MEDIA_HDR set)
+static _Bool (*smp_sethdr)(void *, const char *);
+static struct { uint64_t token[2]; int set; char json[768]; } hdr_cfg, hdr_cur;  // last HDR message; the stream's
+static void hdr_json(const struct cn_hdrcfg *h, char *out, size_t n) {
+  const int pq = h->transfer == 16;
+  // a mastering display without usable numbers counts as none
+  const int mdcv = h->has_mdcv && h->max_lum > 0 && h->gx > 0 && h->bx > 0 && h->rx > 0 && h->wx > 0;
+  const float gx = mdcv ? h->gx : 0.170f, gy = mdcv ? h->gy : 0.797f, bx = mdcv ? h->bx : 0.131f,
+              by = mdcv ? h->by : 0.046f, rx = mdcv ? h->rx : 0.708f, ry = mdcv ? h->ry : 0.292f,
+              wx = mdcv ? h->wx : 0.3127f, wy = mdcv ? h->wy : 0.3290f, lmax = mdcv ? h->max_lum : 1000.f,
+              lmin = mdcv ? h->min_lum : 0.005f;
+  char cll[96] = "";
+  if (h->has_clli && h->max_cll > 0)
+    snprintf(cll, sizeof cll, ",\"maxContentLightLevel\":%d,\"maxPicAverageLightLevel\":%d", (int)(h->max_cll + 0.5f),
+             (int)(h->max_fall + 0.5f));
+#define R5(v) ((int)((v) * 50000.f + 0.5f))
+  snprintf(out, n,
+    "{\"hdrType\":\"%s\",\"sei\":{\"displayPrimariesX0\":%d,\"displayPrimariesY0\":%d,\"displayPrimariesX1\":%d,"
+    "\"displayPrimariesY1\":%d,\"displayPrimariesX2\":%d,\"displayPrimariesY2\":%d,\"whitePointX\":%d,\"whitePointY\":%d,"
+    "\"minDisplayMasteringLuminance\":%d,\"maxDisplayMasteringLuminance\":%d%s},"
+    "\"vui\":{\"transferCharacteristics\":%d,\"colorPrimaries\":%d,\"matrixCoeffs\":%d,\"videoFullRangeFlag\":%s}}",
+    pq ? "HDR10" : "HLG", R5(gx), R5(gy), R5(bx), R5(by), R5(rx), R5(ry), R5(wx), R5(wy),
+    (int)(lmin * 10000.f + 0.5f), (int)(lmax * 10000.f + 0.5f), cll,
+    h->transfer, h->primaries, h->matrix, h->full_range ? "true" : "false");
+#undef R5
+}
+static void hdr_apply(void *self, const char *why) {
+  if (!self || !smp_sethdr || !hdr_cur.set) return;
+  const char *prev = crumb; long prev_since = crumb_since;
+  CRUMB("StarfishMediaAPIs::setHdrInfo");
+  _Bool r = smp_sethdr(self, hdr_cur.json);
+  crumb = prev; crumb_since = prev_since;
+  L("smp setHdrInfo (%s) = %d: %s", why, r, hdr_cur.json);
+}
+static void hdr_message(const unsigned char *p, uint32_t len);  // below, needs the current stream
+static int smp_has_feed(void);
+// At startup, after es_setup: HDR info needs BUFFERSTREAM through NDL (cn_smp_load) and setHdrInfo.
+static void hdr_setup(const char *opts) {
+  if (strstr(opts, "hdr=off")) { L("hdr: off (media.opts)"); return; }
+  if (ndl_mode != 2 || !smp_buffer || !smp_has_feed()) { L("hdr: off (needs LG's buffered player, webOS 5+)"); return; }
+  void *h = dlopen("libplayerAPIs.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (h) *(void **)&smp_sethdr = dlsym(h, "_ZN17StarfishMediaAPIs10setHdrInfoEPKc");
+  if (!smp_sethdr) { L("hdr: off (no StarfishMediaAPIs::setHdrInfo)"); return; }
+  hdr_ok = 1;
+  setenv("CN_MEDIA_HDR", "1", 1);  // run.sh decides CN_TV_HDR from this and the TV's own HDR support
+  L("hdr: setHdrInfo available");
 }
 // libplayerAPIs has Feed under the C++11 string ABI name, so cn_smp_load switches NDL's loads to BUFFERSTREAM
 static int smp_has_feed(void) {
@@ -267,8 +346,13 @@ static void es_setup(const char *opts) {
   *(void **)&smp_setvol = dlsym(h, "_ZN17StarfishMediaAPIs9setVolumeEPKc");
   if (!smp_setvol) { L("compressed audio: off (no StarfishMediaAPIs::setVolume)"); return; }
   es_ok = 1;
-  const char *codecs = strstr(opts, "esaudio=aac") ? "aac" : "aac,opus";
-  es_codecs = strstr(opts, "esaudio=aac") ? 1 << 1 : 1 << 1 | 1 << 2;
+  // Dolby Digital and Dolby Digital Plus (patch 0076, issue #51): every webOS TV decodes both itself (and passes them
+  // on to a sound bar over (e)ARC or optical as its sound settings say), so 5.1 reaches the speakers as 5.1. Chromium
+  // has no decoder for them: they are offered only here, and media.opts "dolby=off" turns them off (sites then pick
+  // another audio track, or a Dolby-only file plays without sound as before).
+  const int aac_only = strstr(opts, "esaudio=aac") != NULL, dolby = !aac_only && !strstr(opts, "dolby=off");
+  const char *codecs = aac_only ? "aac" : dolby ? "aac,opus,ac3,eac3" : "aac,opus";
+  es_codecs = aac_only ? 1 << 1 : 1 << 1 | 1 << 2 | (dolby ? 1 << 3 | 1 << 4 : 0);
   setenv("CN_MEDIA_ES_AUDIO", codecs, 1);
   L("compressed audio: %s", codecs);
 }
@@ -316,7 +400,7 @@ static char *smp_buffer_payload(const char *in) {
   char aud[64] = "", pcm[sizeof es_cur.info] = "";
   if (es_cur.codec && acodec[0]) {
     // compressed audio (patch 0073): the stream's own codec instead of PCM
-    snprintf(aud, sizeof aud, ",\"audio\":\"%s\"", es_cur.codec == 1 ? "AAC" : "OPUS");
+    snprintf(aud, sizeof aud, ",\"audio\":\"%s\"", es_name(es_cur.codec));
     snprintf(pcm, sizeof pcm, "%s", es_cur.info);
   } else if (acodec[0]) {
     snprintf(aud, sizeof aud, ",\"audio\":\"%s\"", acodec);
@@ -368,6 +452,7 @@ _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, co
   CRUMB("NDL_DirectMediaLoad (after StarfishMediaAPIs::Load)");
   L("smp load = %d", r);
   smp_self = c && r ? self : NULL;
+  if (smp_self && hdr_cur.set) hdr_apply(self, "load");  // patch 0077: after Load, as Kodi does
   es_rewritten = c && r && es_cur.codec;
   es_obj = es_rewritten ? self : NULL;
   free(c);
@@ -784,9 +869,25 @@ static void sf_close(const char *why) {
   if (g->done) free(g); else L("direct player: unload still running after 3 s, going on");
 }
 
+static void hdr_message(const unsigned char *p, uint32_t len) {
+  struct cn_hdrcfg h;
+  if (!hdr_ok || len < sizeof h) return;
+  memcpy(&h, p, sizeof h);  // aligned copy: messages sit at any offset in the read buffer
+  if (h.transfer != 16 && h.transfer != 18) { L("hdr: transfer %d is not PQ or HLG", h.transfer); return; }
+  memset(&hdr_cfg, 0, sizeof hdr_cfg);
+  memcpy(hdr_cfg.token, h.token, sizeof hdr_cfg.token);
+  hdr_json(&h, hdr_cfg.json, sizeof hdr_cfg.json);
+  hdr_cfg.set = 1;
+  L("hdr: %s, primaries %d, matrix %d, %s range, mastering display %s, light levels %s", h.transfer == 16 ? "PQ" : "HLG",
+    h.primaries, h.matrix, h.full_range ? "full" : "limited", h.has_mdcv ? "yes" : "no (typical values)",
+    h.has_clli ? "yes" : "no");
+  // the colour changed in a running stream: tell LG's player now
+  if (loaded && smp_self && !memcmp(h.token, cur_token, sizeof cur_token)) { hdr_cur = hdr_cfg; hdr_apply(smp_self, "change"); }
+}
 static void stream_close(const char *why) {
   // compressed audio state belongs to the stream; NDL frees its player object at unload
   smp_self = NULL; es_obj = NULL; es_rewritten = 0; o_es_silent = 0; es_vol_ready = 0; memset(&es_cur, 0, sizeof es_cur);
+  memset(&hdr_cur, 0, sizeof hdr_cur);
   if (sf_api) { sf_close(why); loaded = 0; cur_owner = -1; memset(cur_token, 0, sizeof cur_token); return; }
   if (ndl_mode == 1) {
     if (old_aopen) { int r = ndl1_aclose(); L("audio close (%s) = %d", why, r); old_aopen = 0; }
@@ -876,6 +977,8 @@ static void stream_open(int fd, const struct cn_open *o) {
   // compressed audio: the AUDIOCFG the renderer sent just before this OPEN (sf_load_message / cn_smp_load put it in
   // the load message)
   if (es_cfg.codec && o->audio_rate && !memcmp(es_cfg.token, o->token, sizeof o->token)) es_cur = es_cfg;
+  // HDR (patch 0077): the HDR message the renderer sent just before this OPEN; cn_smp_load applies it after Load
+  if (hdr_cfg.set && !memcmp(hdr_cfg.token, o->token, sizeof o->token)) hdr_cur = hdr_cfg;
   es_afeeds = 0; es_vol = 100;  // the renderer sends VOLUME right after its OPEN
   if (es_cur.codec && !(es_codecs & 1 << es_cur.codec)) {
     // a codec this launcher didn't offer (the renderer reads the same CN_MEDIA_ES_AUDIO, so it shouldn't happen):
@@ -994,6 +1097,9 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
     break;
   case CN_AUDIOCFG:
     es_audiocfg(p, len);
+    break;
+  case CN_HDR:
+    hdr_message(p, len);
     break;
   case CN_VOLUME: {
     float v;
@@ -1696,7 +1802,7 @@ int main(int argc, char **argv) {
     setenv("CN_EXPORTED_SET_PROPERTY", exported_set_property ? "1" : "0", 1);
     // patch 0073: LG's buffered player plays each block at its time, so the renderer sends audio further ahead
     // (CN_MEDIA_BUFFERED); compressed audio only on BUFFERSTREAM through NDL
-    if (sf_mode == SF_OFF) es_setup(opts);
+    if (sf_mode == SF_OFF) { es_setup(opts); hdr_setup(opts); }
     else es_setup_direct(opts);
     int buffered = sf_mode != SF_OFF || (ndl_mode == 2 && smp_buffer && smp_has_feed());
     if (buffered) setenv("CN_MEDIA_BUFFERED", "1", 1);

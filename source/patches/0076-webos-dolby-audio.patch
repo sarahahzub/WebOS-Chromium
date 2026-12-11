@@ -1,0 +1,174 @@
+# why: Dolby Digital and Dolby Digital Plus (AC-3, E-AC-3) didn't play (#51): Chromium leaves both out of desktop
+# builds, so MediaSource.isTypeSupported / canPlayType said no to "ac-3" and "ec-3" (sites picked stereo AAC), and a
+# file's Dolby track was dropped (the picture played without sound). Every webOS TV decodes both itself, 5.1
+# included, and passes them on to a sound bar or receiver as its sound settings say. args.gn now sets
+# enable_platform_ac3_eac3_audio (MP4/MKV demuxing only; FFmpeg's decoder stays out), and:
+# - the NDL renderer (patches 0023, 0073) sends AC-3 and E-AC-3 frames as they are to the launcher, AUDIOCFG codec 3
+#   and 4; the launcher loads LG's buffered player with "AC3" / "AC3 PLUS" (package/launcher/cnrun.c);
+# - IsDecoderDolbyAc3Eac3Supported says yes only when the launcher offers the codec in $CN_MEDIA_ES_AUDIO (webOS 5+
+#   with LG's buffered player; media.opts "dolby=off", "esaudio=off" or "esaudio=aac" take it away). Elsewhere it
+#   says no, so sites pick another track and FFmpegDemuxer leaves a Dolby track out as before;
+# - a Dolby track that still reaches the renderer without the TV's decoder (no other way to decode it) is read and
+#   dropped, so the picture plays without sound instead of failing or stalling the demuxer.
+# Facts only from Kodi's webOS player (xbmc MediaPipelineWebOS.cpp): the codec names and the ac3PlusInfo keys.
+diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/renderer/media/cn_ndl_renderer.cc
+index 2feeaa5..427c0aa 100644
+--- a/src/content/renderer/media/cn_ndl_renderer.cc
++++ b/src/content/renderer/media/cn_ndl_renderer.cc
+@@ -89,13 +89,42 @@ bool BufferedPlayer() {
+   return s && !strcmp(s, "1");
+ }
+ // The compressed audio codecs the launcher's player takes ("aac,opus"), from CN_MEDIA_ES_AUDIO.
++// chromium-native (patch 0076): a comma-separated list now ("aac,opus,ac3,eac3"), matched name by name: "ac3" is
++// also the end of "eac3".
++bool EsListHas(const char* list, const char* name) {
++  const size_t n = strlen(name);
++  for (const char* p = list; p && *p;) {
++    const char* e = strchr(p, ',');
++    const size_t len = e ? static_cast<size_t>(e - p) : strlen(p);
++    if (len == n && !strncmp(p, name, n)) return true;
++    p = e ? e + 1 : nullptr;
++  }
++  return false;
++}
+ bool EsAudioCodec(media::AudioCodec c) {
+   const char* s = getenv("CN_MEDIA_ES_AUDIO");
+   if (!s) return false;
+-  if (c == media::AudioCodec::kAAC) return strstr(s, "aac") != nullptr;
+-  if (c == media::AudioCodec::kOpus) return strstr(s, "opus") != nullptr;
++  if (c == media::AudioCodec::kAAC) return EsListHas(s, "aac");
++  if (c == media::AudioCodec::kOpus) return EsListHas(s, "opus");
++  if (c == media::AudioCodec::kAC3) return EsListHas(s, "ac3");
++  if (c == media::AudioCodec::kEAC3) return EsListHas(s, "eac3");
+   return false;
+ }
++// AUDIOCFG codec numbers (the launcher's es_codecs bits): 1 AAC, 2 Opus, 3 AC-3, 4 E-AC-3.
++int EsCodecId(media::AudioCodec c) {
++  switch (c) {
++    case media::AudioCodec::kAAC: return 1;
++    case media::AudioCodec::kOpus: return 2;
++    case media::AudioCodec::kAC3: return 3;
++    case media::AudioCodec::kEAC3: return 4;
++    default: return 0;
++  }
++}
++// Dolby Digital (AC-3) and Dolby Digital Plus (E-AC-3): this build has no decoder for them (FFmpeg's isn't built),
++// only the TV's own.
++bool IsDolby(media::AudioCodec c) {
++  return c == media::AudioCodec::kAC3 || c == media::AudioCodec::kEAC3;
++}
+ // ADTS parameters from an AudioSpecificConfig (ISO 14496-3 1.6.2.1). HE-AAC (object type 5 or 29) is sent as its
+ // AAC-LC core; decoders find the SBR part in the frames themselves.
+ struct Adts { int profile = 1, freq_index = -1, channels = 0; };
+@@ -174,6 +203,17 @@ class CnNdlRenderer : public media::Renderer {
+       FinishInit(std::move(init_cb));
+       return;
+     }
++    if (audio_ && IsDolby(audio_->audio_decoder_config().codec())) {
++      // chromium-native (patch 0076): Dolby audio, but the launcher's player doesn't take it (webOS 4, media.opts
++      // "esaudio=off" or "dolby=off"). Nothing here decodes it: the picture plays without sound, as before 0076,
++      // when the demuxer left such tracks out. The track is still read (and dropped) on the compressed path's
++      // schedule: a demuxer whose audio queue fills up stops reading video too.
++      LOG(ERROR) << "cn-ndl: audio " << media::GetCodecName(audio_->audio_decoder_config().codec())
++                 << " but the TV's decoder isn't offered, playing without sound";
++      es_audio_ = drop_audio_ = true;
++      FinishInit(std::move(init_cb));
++      return;
++    }
+     if (audio_) {
+       // Chromium decodes Opus (YouTube's audio) with OpusAudioDecoder; FFmpeg's decoder rejects it (on the TV:
+       // "audio decoder init failed" -> software playback). Everything else (AAC, MP3, Vorbis, FLAC) is FFmpeg.
+@@ -311,7 +351,8 @@ class CnNdlRenderer : public media::Renderer {
+   // media.opts "esaudio=off" keeps PCM (the launcher then leaves CN_MEDIA_ES_AUDIO unset).
+   bool UseEsAudio(const media::AudioDecoderConfig& ac) {
+     if (!EsAudioCodec(ac.codec()) || ac.is_encrypted() || ac.channels() < 1 || ac.channels() > 8) return false;
+-    es_codec_ = ac.codec() == media::AudioCodec::kAAC ? 1 : 2;
++    es_codec_ = EsCodecId(ac.codec());  // chromium-native (patch 0076): AC-3 and E-AC-3 too
++    if (!es_codec_) return false;
+     if (es_codec_ == 1) {
+       Adts a;
+       if (!ParseAsc(ac.extra_data(), &a)) {
+@@ -445,18 +486,20 @@ class CnNdlRenderer : public media::Renderer {
+   }
+ 
+   void SendOpen() {
+-    if (es_audio_) SendAudioCfg();
++    if (es_audio_ && !drop_audio_) SendAudioCfg();
+     Open o{};
+     Token(o.token);
+     o.codec = NdlCodec(vcfg_.codec());
+     o.width = natural_size_.width();
+     o.height = natural_size_.height();
+-    o.audio_rate = audio_ ? audio_->audio_decoder_config().samples_per_second() : 0;
++    // chromium-native (patch 0076): dropped Dolby audio opens a video-only stream (the launcher then feeds no audio)
++    o.audio_rate = audio_ && !drop_audio_ ? audio_->audio_decoder_config().samples_per_second() : 0;
+     o.audio_channels = 2;
+     Send(kOpen, &o, sizeof(o), nullptr, 0);
+     if (es_audio_) SendVolume();  // the pipeline set the volume before StartPlayingFrom; muted pages stay muted
+   }
+   void SendVolume() {
++    if (drop_audio_) return;
+     uint64_t t[2];
+     Token(t);
+     const float v = volume_;
+@@ -560,6 +603,10 @@ class CnNdlRenderer : public media::Renderer {
+ 
+   // chromium-native (patch 0073): compressed audio goes on as it came from the demuxer.
+   void OnEsAudioRead(media::DemuxerStream::Status status, media::DemuxerStream::DecoderBufferVector bufs) {
++    if (status == media::DemuxerStream::kConfigChanged && drop_audio_) {  // chromium-native (patch 0076): still dropped
++      Pump();
++      return;
++    }
+     if (status == media::DemuxerStream::kConfigChanged) {
+       const auto ac = audio_->audio_decoder_config();
+       const int old_codec = es_codec_, old_rate = es_rate_, old_channels = es_channels_;
+@@ -659,6 +706,10 @@ class CnNdlRenderer : public media::Renderer {
+     const uint8_t* p = b.size() ? &*b.begin() : nullptr;
+     const size_t n = b.size();
+     if (!p || !n) return;
++    if (drop_audio_) {  // chromium-native (patch 0076): no decoder
++      last_audio_end_ = b.timestamp() + b.duration();
++      return;
++    }
+     int64_t pts = AudioPtsMs(b.timestamp());
+     if (es_codec_ == 1 && !(n >= 2 && p[0] == 0xFF && (p[1] & 0xF0) == 0xF0)) {
+       const size_t len = n + 7;
+@@ -823,6 +874,7 @@ class CnNdlRenderer : public media::Renderer {
+   // chromium-native (patch 0073)
+   bool es_audio_ = false, audio_anchored_ = false;
+   int es_codec_ = 0, es_rate_ = 0, es_channels_ = 0;
++  bool drop_audio_ = false;  // chromium-native (patch 0076): Dolby audio the TV's decoder isn't offered for: dropped
+   Adts adts_;
+   int64_t audio_anchor_us_ = 0;
+   base::TimeDelta audio_anchor_ts_;
+diff --git a/src/media/base/supported_types.cc b/src/media/base/supported_types.cc
+index 36f106e..1053ae2 100644
+--- a/src/media/base/supported_types.cc
++++ b/src/media/base/supported_types.cc
+@@ -334,7 +334,25 @@ bool IsDecoderDolbyVisionProfileSupported(const VideoType& type) {
+ }
+ 
+ bool IsDecoderDolbyAc3Eac3Supported(const AudioType& type) {
+-#if BUILDFLAG(ENABLE_PLATFORM_AC3_EAC3_AUDIO)
++#if BUILDFLAG(ENABLE_PLATFORM_AC3_EAC3_AUDIO) && defined(OS_WEBOS)
++  // chromium-native (patch 0076): nothing in this build decodes AC-3 or
++  // E-AC-3; the NDL renderer (patch 0023) sends them to the TV's decoder when
++  // the launcher offers that codec in $CN_MEDIA_ES_AUDIO (webOS 5+, LG's
++  // buffered player). Elsewhere say no, so sites pick another audio track.
++  if (const char* s = getenv("CN_MEDIA_ES_AUDIO"); s && *s) {
++    const char* want = type.codec == AudioCodec::kEAC3 ? "eac3" : "ac3";
++    const size_t n = strlen(want);
++    for (const char* p = s; p && *p;) {
++      const char* e = strchr(p, ',');
++      const size_t len = e ? static_cast<size_t>(e - p) : strlen(p);
++      if (len == n && !strncmp(p, want, n)) {
++        return true;
++      }
++      p = e ? e + 1 : nullptr;
++    }
++  }
++  return false;
++#elif BUILDFLAG(ENABLE_PLATFORM_AC3_EAC3_AUDIO)
+ #if BUILDFLAG(ENABLE_MOJO_AUDIO_DECODER) && \
+     (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC))
+   return GetSupplementalDecoderAudioTypeCache()->IsProfileSupported(type);

@@ -35,6 +35,7 @@ use_lttng = false
 enable_webos_smack = false
 use_pulseaudio = true
 proprietary_codecs = true
+enable_platform_ac3_eac3_audio = true   # issue #51: Dolby Digital (Plus) demuxing for the TV's own decoder (patch 0076); no decoder in Chrome
 ffmpeg_branding = "Chrome"
 is_cross_linux_build = true
 use_sysroot = true

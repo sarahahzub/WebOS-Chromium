@@ -1,0 +1,157 @@
+# why: HDR video played as SDR (#51), with washed-out colours. Three gaps:
+# - pages never saw an HDR screen: "(dynamic-range: high)" follows the display's colour spaces, and Chrome's window
+#   on webOS is SDR. But video plays on the TV's own video plane (patch 0023). With CN_TV_HDR=1 (run.sh: an HDR model
+#   per webOS's tv.model.supportHDR, hardware video on webOS 5+, and the launcher able to pass HDR on; media.opts
+#   "hdr=on/off" overrides) it matches, which YouTube checks before it offers HDR formats;
+# - VP9 profile 2 (10-bit, YouTube's HDR format) was unsupported: this build's libvpx has no high bit depth on ARM.
+#   With CN_TV_HDR=1 it is supported, as LG's decoder plays it through the NDL renderer (like HEVC Main 10, 0055);
+# - LG's player only switches the panel to HDR when it knows: HEVC carries HDR in its bitstream, VP9 and AV1 only in
+#   the container. The NDL renderer now sends PQ (HDR10) and HLG streams' colour code points, mastering display and
+#   light levels to the launcher (message 12, before OPEN and when they change), which passes them to LG's player
+#   with StarfishMediaAPIs::setHdrInfo after Load (package/launcher/cnrun.c).
+# Facts only from Kodi's webOS player (xbmc MediaPipelineWebOS.cpp SetHDR): the setHdrInfo keys and units.
+# Not changed: Chrome's own compositing stays SDR (no HDR images or software-decoded HDR video); Dolby Vision.
+diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/renderer/media/cn_ndl_renderer.cc
+index 427c0aa..52bdfa8 100644
+--- a/src/content/renderer/media/cn_ndl_renderer.cc
++++ b/src/content/renderer/media/cn_ndl_renderer.cc
+@@ -26,6 +26,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+@@ -57,6 +58,17 @@ enum : uint32_t { kOpen = 1, kVideo = 2, kAudio = 3, kClose = 4, kSrc = 6 };
+ enum : uint32_t { kAudioCfg = 10, kVolume = 11 };
+ struct AudioCfg { uint64_t token[2]; int32_t codec, rate, channels, object_type; uint32_t header_len; };
+ struct Open { uint64_t token[2]; int32_t codec, width, height, audio_rate, audio_channels; };
++// chromium-native (patch 0077): kHdr, before kOpen, for PQ (HDR10) and HLG video: the stream's colour description
++// (ISO/IEC 23001-8 code points, as in the codec's VUI) and, when the container or codec has it, its mastering display
++// (SMPTE ST 2086: CIE 1931 xy chromaticities, luminance in cd/m2) and content light levels (CTA-861.3, cd/m2). The
++// launcher gives them to LG's player (StarfishMediaAPIs::setHdrInfo), which then switches the panel to HDR: VP9 and
++// AV1 carry HDR only in the container (WebM Colour, MP4 colr/mdcv/clli), which LG's decoder never sees.
++enum : uint32_t { kHdr = 12 };
++struct Hdr {
++  uint64_t token[2];
++  int32_t transfer, primaries, matrix, full_range, has_mdcv, has_clli;
++  float rx, ry, gx, gy, bx, by, wx, wy, max_lum, min_lum, max_cll, max_fall;
++};
+ struct Src { uint64_t token[2]; int32_t w, h; };
+ 
+ int NdlCodec(media::VideoCodec c) {
+@@ -485,7 +497,48 @@ class CnNdlRenderer : public media::Renderer {
+     Send(kAudioCfg, &c, sizeof(c), ac.extra_data().data(), ac.extra_data().size());
+   }
+ 
++  // chromium-native (patch 0077): HDR video's colour description for the launcher (see kHdr). SDR sends nothing.
++  void SendHdr() {
++    const media::VideoColorSpace& cs = vcfg_.color_space_info();
++    const auto tr = cs.transfer();
++    if (tr != media::VideoColorSpace::TransferID::SMPTEST2084 &&
++        tr != media::VideoColorSpace::TransferID::ARIB_STD_B67) {
++      return;
++    }
++    Hdr h{};
++    Token(h.token);
++    h.transfer = static_cast<int32_t>(tr);
++    h.primaries = static_cast<int32_t>(cs.primaries());
++    h.matrix = static_cast<int32_t>(cs.matrix());
++    h.full_range = cs.range() == gfx::ColorSpace::RangeID::FULL;
++    const gfx::HDRMetadata& md = vcfg_.hdr_metadata();
++    if (md.HasMDCV()) {
++      const auto& m = md.GetMDCV();
++      h.has_mdcv = 1;
++      h.rx = m.fDisplayPrimaries.fRX;
++      h.ry = m.fDisplayPrimaries.fRY;
++      h.gx = m.fDisplayPrimaries.fGX;
++      h.gy = m.fDisplayPrimaries.fGY;
++      h.bx = m.fDisplayPrimaries.fBX;
++      h.by = m.fDisplayPrimaries.fBY;
++      h.wx = m.fDisplayPrimaries.fWX;
++      h.wy = m.fDisplayPrimaries.fWY;
++      h.max_lum = m.fMaximumDisplayMasteringLuminance;
++      h.min_lum = m.fMinimumDisplayMasteringLuminance;
++    }
++    if (md.HasCLLI()) {
++      h.has_clli = 1;
++      h.max_cll = md.GetCLLI().fMaxCLL;
++      h.max_fall = md.GetCLLI().fMaxFALL;
++    }
++    LOG(ERROR) << "cn-ndl: HDR video, " << cs.ToString() << (h.has_mdcv ? ", mastering display " : "")
++               << (h.has_mdcv ? base::NumberToString(h.max_lum) + " cd/m2" : "")
++               << (h.has_clli ? ", MaxCLL " + base::NumberToString(h.max_cll) : "");
++    Send(kHdr, &h, sizeof(h), nullptr, 0);
++  }
++
+   void SendOpen() {
++    SendHdr();
+     if (es_audio_ && !drop_audio_) SendAudioCfg();
+     Open o{};
+     Token(o.token);
+@@ -546,7 +599,11 @@ class CnNdlRenderer : public media::Renderer {
+           s.h = natural_size_.height();
+           Send(kSrc, &s, sizeof(s), nullptr, 0);
+         }
++        const bool same_codec = NdlCodec(c.codec()) == NdlCodec(vcfg_.codec());
++        const bool hdr_changed =
++            c.color_space_info() != vcfg_.color_space_info() || !(c.hdr_metadata() == vcfg_.hdr_metadata());
+         vcfg_ = c;
++        if (same_codec && hdr_changed) SendHdr();  // chromium-native (patch 0077): to the running stream
+         client_->OnVideoNaturalSizeChange(natural_size_);
+         PaintHole();
+         RequestVideo();
+diff --git a/src/media/base/supported_types.cc b/src/media/base/supported_types.cc
+index 1053ae2..e8266f1 100644
+--- a/src/media/base/supported_types.cc
++++ b/src/media/base/supported_types.cc
+@@ -268,6 +268,18 @@ bool IsDecoderHevcProfileSupported(const VideoType& type) {
+ }
+ 
+ bool IsDecoderVp9ProfileSupported(const VideoType& type) {
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0077): VP9 profile 2 (10-bit, YouTube's HDR
++  // format). This build's libvpx has no high bit depth on ARM, but LG's
++  // decoder plays it through the NDL renderer (patch 0023). run.sh sets
++  // CN_TV_HDR=1 only for HDR models on webOS 5+ with hardware video, where the
++  // decoder takes VP9 profile 2; elsewhere profile 2 stays unsupported.
++  if (type.profile == VP9PROFILE_PROFILE2) {
++    if (const char* hdr = getenv("CN_TV_HDR"); hdr && hdr[0] == '1') {
++      return IsColorSpaceSupported(type.color_space);
++    }
++  }
++#endif  // defined(OS_WEBOS)
+ #if BUILDFLAG(IS_ANDROID)
+   // After Q, all VP9 profiles are required by Android
+   return IsColorSpaceSupported(type.color_space);
+diff --git a/src/third_party/blink/renderer/core/css/media_values.cc b/src/third_party/blink/renderer/core/css/media_values.cc
+index 0d60244..e38ec9f 100644
+--- a/src/third_party/blink/renderer/core/css/media_values.cc
++++ b/src/third_party/blink/renderer/core/css/media_values.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/css/media_values.h"
+ 
++#include <stdlib.h>
++
+ #include "third_party/blink/public/common/css/scripting.h"
+ #include "third_party/blink/renderer/core/css/css_resolution_units.h"
+ #include "third_party/blink/renderer/core/css/css_to_length_conversion_data.h"
+@@ -199,6 +201,16 @@ float MediaValues::CalculateDevicePixelRatio(LocalFrame* frame) {
+ bool MediaValues::CalculateDeviceSupportsHDR(LocalFrame* frame) {
+   DCHECK(frame);
+   DCHECK(frame->GetPage());
++  // chromium-native (patch 0077): on an LG TV the page's video plays on the
++  // TV's own video plane (patch 0023), not through Chrome's compositor, so
++  // what counts is the panel, not the SDR window Chrome draws into. run.sh
++  // sets CN_TV_HDR=1 when webOS says the TV is an HDR model
++  // (tv.model.supportHDR) and the hardware video path can take HDR codecs.
++  // Then "(dynamic-range: high)" matches, which sites such as YouTube check
++  // before offering HDR ("video-dynamic-range" is still experimental in Blink).
++  if (const char* hdr = getenv("CN_TV_HDR"); hdr && hdr[0] == '1') {
++    return true;
++  }
+   return frame->GetPage()
+       ->GetChromeClient()
+       .GetScreenInfo(*frame)

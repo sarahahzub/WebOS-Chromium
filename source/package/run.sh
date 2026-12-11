@@ -42,6 +42,18 @@ cc_of() {
 	'{"category":"option","keys":["country"]}' > "$CQ" 2>&1
   c=$(cc_of "$CQ")
   [ -n "$c" ] && [ "$(cat "$S/country" 2>/dev/null)" != "$c" ] && echo "$c" > "$S/country" ) </dev/null >/dev/null 2>&1 &
+# HDR (patch 0077, issue #51): whether the TV is an HDR model, from webOS's config service (the key Kodi's webOS
+# player reads), asked the same way and kept in $S/tvhdr for the next start. Only when the launcher can pass HDR on
+# to LG's player ($CN_MEDIA_HDR: webOS 5+ with the buffered player) and media.opts doesn't decide it (hdr=on/off).
+HQ=$T/hdr.reply
+rm -f "$HQ"
+hdr_of() { sed -n 's/.*"tv.model.supportHDR" *: *true.*/true/p; s/.*"tv.model.supportHDR" *: *false.*/false/p' "$1" 2>/dev/null | head -n 1; }
+if [ "$CN_MEDIA_HDR" = 1 ] && ! grep -qE 'hdr=(on|off)' "$T/media.opts" 2>/dev/null; then
+	( sleep 3 | luna-send-pub -n 1 -w 2500 luna://com.webos.service.config/getConfigs \
+		'{"configNames":["tv.model.supportHDR"]}' > "$HQ" 2>&1
+	  h=$(hdr_of "$HQ")
+	  [ -n "$h" ] && [ "$(cat "$S/tvhdr" 2>/dev/null)" != "$h" ] && echo "$h" > "$S/tvhdr" ) </dev/null >/dev/null 2>&1 &
+fi
 # one-time move of a profile made by older versions in /tmp
 [ "$S" != "$T" ] && [ -d "$T/profile/Default" ] && [ ! -d "$S/profile/Default" ] && cp -a "$T/profile/." "$S/profile/" && rm -rf "$T/profile"
 # after the move: cp -a copies the RAM profile's own mode (755) onto the folder
@@ -443,6 +455,33 @@ if [ -x "$B/chrome" ]; then
 	[ -n "$CC" ] || { CC=US; CC_FROM="the TV gives no country: the US list, $(tr -d '\n' < "$CQ" 2>/dev/null | cut -c1-120)"; }
 	COUNTRY=--search-engine-choice-country=$CC
 	echo "country $CC ($CC_FROM)" > "$T/country.txt"
+	# HDR (patch 0077): CN_TV_HDR=1 makes pages see an HDR screen ("(dynamic-range: high)") and VP9 profile 2 (10-bit,
+	# YouTube's HDR) as supported; the video then plays on LG's decoder, which the launcher tells about the HDR
+	# (setHdrInfo). Only on HDR models, and only where the launcher can do that ($CN_MEDIA_HDR). media.opts "hdr=on"
+	# turns it on without asking the TV (tests), "hdr=off" turns it and the launcher's part off.
+	CN_TV_HDR=0
+	if grep -q 'hdr=off' "$T/media.opts" 2>/dev/null; then
+		HDR_FROM="media.opts hdr=off"
+	elif grep -q 'hdr=on' "$T/media.opts" 2>/dev/null && [ "$CN_NDL_API" = new ]; then
+		CN_TV_HDR=1 HDR_FROM="media.opts hdr=on"
+	elif [ "$CN_MEDIA_HDR" != 1 ]; then
+		HDR_FROM="the launcher can't pass HDR on here (webOS 4, no hardware video, or no setHdrInfo)"
+	else
+		TVHDR=$(hdr_of "$HQ"); HDR_FROM="config service"
+		[ -n "$TVHDR" ] || { TVHDR=$(sed -n '1s/^\(true\)$/\1/p; 1s/^\(false\)$/\1/p' "$S/tvhdr" 2>/dev/null); HDR_FROM="kept from the last start"; }
+		if [ -z "$TVHDR" ]; then
+			n=0 st=0.1; sleep $st 2>/dev/null || st=1
+			while [ -z "$TVHDR" ] && [ $n -lt 20 ] && ! grep -q '"returnValue"' "$HQ" 2>/dev/null; do
+				sleep $st; n=$((n + 1)); [ "$st" = 1 ] && n=$((n + 9))
+				TVHDR=$(hdr_of "$HQ")
+			done
+			HDR_FROM="config service, waited"
+		fi
+		[ "$TVHDR" = true ] && CN_TV_HDR=1
+		[ -n "$TVHDR" ] || HDR_FROM="no answer: $(tr -d '\n' < "$HQ" 2>/dev/null | cut -c1-120)"
+	fi
+	export CN_TV_HDR
+	echo "hdr $CN_TV_HDR ($HDR_FROM)" > "$T/hdr.txt"
 	# Screen saver: patch 0049 writes the number of playing media sessions to $CN_PLAYSTATE_FILE; the launcher's screen
 	# saver guard answers webOS's screen saver requests from it.
 	export CN_PLAYSTATE_FILE=$T/playstate
