@@ -79,6 +79,8 @@ Close and reopen the browser to apply them. A TV restart clears them.
 | `smp=ndl` | webOS 4 only: hardware video through LG's older NDL player instead of the buffered player (1.1.0 and older). |
 | `esaudio=off` | webOS 5 and newer: a video's AAC or Opus sound is decoded by the browser and sent to the TV as PCM, as in 1.1.7 and older, instead of going to the TV's own decoder. `esaudio=aac` does this for Opus only. |
 | `esaudio=on` | webOS 4 (test): a video's AAC sound goes to the TV's own decoder instead of being decoded by the browser. Opus sound (most YouTube videos) stays as before. |
+| `dolby=off` | webOS 5 and newer: sites aren't offered Dolby Digital (AC-3, E-AC-3) sound, as in 1.1.26 and older. |
+| `hdr=off` | No HDR: pages see an SDR screen and the TV isn't told about HDR video, as in 1.1.26 and older. `hdr=on` turns HDR on without asking the TV whether it supports it. |
 | `omnibox=lite` | A lighter address bar for the remote: 5 suggestions, fewer suggestion sources, and suggestions only after a short pause in typing. On an LG C1 it reacts in about 90 ms instead of 160 ms. |
 
 For example: `echo js=full >> /tmp/io.github.sarahahzub.chromium/media.opts`
@@ -139,6 +141,14 @@ Reported working by testers:
 
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
+
+## New in 1.1.27
+
+- Dolby Digital and Dolby Digital Plus (AC-3, E-AC-3) sound, 5.1 included, on webOS 5 and newer (#51). It goes to
+  the TV's own decoder, so a sound bar or receiver on (e)ARC or optical gets it as the TV's sound settings say. Sites
+  that offer a Dolby track now pick it, and video files with Dolby sound play with sound.
+- HDR video on HDR TVs, webOS 5 and newer (#51). Sites now see an HDR screen, YouTube offers its HDR formats, and the
+  TV switches to HDR10 or HLG for HDR video.
 
 ## New in 1.1.26
 
@@ -212,6 +222,8 @@ issue template, whether it works or not.
 - Google traffic that stays: the New Tab page talks to www.google.com and www.gstatic.com because Google is the
   default search engine. Choosing another search engine in Settings stops that.
 - No DRM: there's no Widevine, so Netflix, Prime Video and similar sites won't play.
+- Dolby sound and HDR need webOS 5 or newer. On webOS 4 sites still get stereo sound and SDR video. Dolby Vision
+  isn't supported: those videos play as HDR10 where the site offers that.
 - No Google account sync. Chromium builds have no Google API keys, so the account menu says sync isn't available.
 - Memory: the TV shares its RAM between all running apps (about 630 MB on our test TV), so several heavy tabs get
   slow.
@@ -229,7 +241,6 @@ What we're working towards, in no fixed order and without dates:
   Chromium builds in 2021, so this would go through another service.
 - DRM (Widevine) for Netflix, Prime Video and similar sites. It's the hardest item, and we don't know yet whether it
   can work on the TV.
-- HDR video on TVs that support it.
 - Lower memory use, so more tabs fit on TVs with little RAM.
 - 4K video without having to turn it on in TV Tools.
 - Smoother video and faster pages on older TVs.
