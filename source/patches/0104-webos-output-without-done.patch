@@ -1,0 +1,71 @@
+# why: The browser starts on webOS 3 (#56). Chromium waits for a complete wl_output before it opens its window.
+# - LG's webOS 3.9 compositor offers wl_output version 2 but never sends its `done` event: the splash screen went black and
+#   one process ran at 100 % CPU. A wl_display.sync after the mode ends the wait. Compositors that send `done` (webOS 4+)
+#   are ready before that answer comes.
+# - webOS 3.4 offers version 1, which Chromium ignored. Version 2 only adds `scale` and `done`; without `scale` the scale is
+#   1, as on every TV.
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_output.cc b/src/ui/ozone/platform/wayland/host/wayland_output.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_output.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_output.cc
+@@ -20,7 +20,9 @@
+ namespace ui {
+ 
+ namespace {
+-constexpr uint32_t kMinVersion = 2;
++// chromium-native (patch 0104): some webOS 3.4 TVs offer version 1, which has
++// no `scale` and no `done`. The scale stays 1, for `done` see OnDoneSync.
++constexpr uint32_t kMinVersion = 1;
+ constexpr uint32_t kMaxVersion = 4;
+ }  // namespace
+ 
+@@ -231,6 +233,31 @@ void WaylandOutput::OnMode(void* data,
+   auto* self = static_cast<WaylandOutput*>(data);
+   if (self && (flags & WL_OUTPUT_MODE_CURRENT)) {
+     self->physical_size_ = gfx::Size(width, height);
++    // chromium-native (patch 0104): see OnDoneSync.
++    if (!self->is_ready_ && !self->done_sync_ && self->connection_) {
++      static constexpr wl_callback_listener kDoneSyncListener = {
++          .done = &OnDoneSync,
++      };
++      self->done_sync_.reset(self->connection_->GetSyncCallback());
++      wl_callback_add_listener(self->done_sync_.get(), &kDoneSyncListener,
++                               self);
++    }
++  }
++}
++
++// chromium-native (patch 0104): LG's compositor on webOS 3 offers wl_output
++// version 2 but never sends wl_output.done, and the browser would wait for
++// it forever before opening its window. The events of a new output come before
++// the answer to a wl_display.sync sent after them, so an output that has its
++// mode but no `done` by then won't get one. static
++void WaylandOutput::OnDoneSync(void* data,
++                               wl_callback* callback,
++                               uint32_t serial) {
++  auto* self = static_cast<WaylandOutput*>(data);
++  self->done_sync_.reset();
++  if (!self->is_ready_) {
++    LOG(WARNING) << "No wl_output.done from the compositor, going on without";
++    OnDone(self, self->output_.get());
+   }
+ }
+ 
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_output.h b/src/ui/ozone/platform/wayland/host/wayland_output.h
+--- a/src/ui/ozone/platform/wayland/host/wayland_output.h
++++ b/src/ui/ozone/platform/wayland/host/wayland_output.h
+@@ -168,6 +168,7 @@ class WaylandOutput : public wl::GlobalObjectRegistrar<WaylandOutput> {
+                      int32_t height,
+                      int32_t refresh);
+   static void OnDone(void* data, wl_output* output);
++  static void OnDoneSync(void* data, wl_callback* callback, uint32_t serial);
+   static void OnScale(void* data, wl_output* output, int32_t factor);
+   static void OnName(void* data, wl_output* output, const char* name);
+   static void OnDescription(void* data,
+@@ -186,6 +187,7 @@ class WaylandOutput : public wl::GlobalObjectRegistrar<WaylandOutput> {
+ 
+   const Id output_id_ = 0;
+   wl::Object<wl_output> output_;
++  wl::Object<wl_callback> done_sync_;  // chromium-native (patch 0104)
+   std::unique_ptr<XDGOutput> xdg_output_;
+   std::unique_ptr<WaylandWpColorManagementOutput> wp_color_management_output_;
+ 

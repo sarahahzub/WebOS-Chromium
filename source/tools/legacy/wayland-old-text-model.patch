@@ -1,0 +1,86 @@
+--- a/src/wayland-client.c
++++ b/src/wayland-client.c
+@@ -814,6 +814,34 @@
+ 	return wl_proxy_marshal_array_flags(proxy, opcode, interface, version, 0, args);
+ }
+ 
++/* The interface descriptions come from the TV's own libwayland-webos-client,
++ * the request numbers from the protocol the browser was built with (webOS 4
++ * and later). webOS 4 put set_max_text_length and set_platform_data in front
++ * of text_model's show_input_panel and hide_input_panel, so on webOS 3 those
++ * two are 9 and 10 instead of 11 and 12. Returns 0 for a request the TV does
++ * not have; it must not be looked up past the end of the table. */
++static int
++tv_request(struct wl_proxy *proxy, uint32_t *opcode)
++{
++	const struct wl_interface *interface = proxy->object.interface;
++
++	if (interface->method_count == 11 && *opcode >= 9 &&
++	    strcmp(interface->name, "text_model") == 0) {
++		if (*opcode != 11 && *opcode != 12)
++			return 0;
++		*opcode -= 2;
++	}
++	return *opcode < (uint32_t)interface->method_count;
++}
++
++static const char *
++request_signature(struct wl_proxy *proxy, uint32_t opcode)
++{
++	if (!tv_request(proxy, &opcode))
++		return "";
++	return proxy->object.interface->methods[opcode].signature;
++}
++
+ /** Prepare a request to be sent to the compositor
+  *
+  * \param proxy The proxy object
+@@ -850,7 +878,7 @@
+ 	va_list ap;
+ 
+ 	va_start(ap, flags);
+-	wl_argument_from_va_list(proxy->object.interface->methods[opcode].signature,
++	wl_argument_from_va_list(request_signature(proxy, opcode),
+ 				 args, WL_CLOSURE_MAX_ARGS, ap);
+ 	va_end(ap);
+ 
+@@ -899,6 +927,12 @@
+ 
+ 	pthread_mutex_lock(&disp->mutex);
+ 
++	if (!tv_request(proxy, &opcode)) {
++		wl_log("%s: request %u does not exist on this TV, ignored\n",
++		       proxy->object.interface->name, opcode);
++		goto err_unlock;
++	}
++
+ 	message = &proxy->object.interface->methods[opcode];
+ 	if (interface) {
+ 		new_proxy = create_outgoing_proxy(proxy, message,
+@@ -970,7 +1004,7 @@
+ 	va_list ap;
+ 
+ 	va_start(ap, opcode);
+-	wl_argument_from_va_list(proxy->object.interface->methods[opcode].signature,
++	wl_argument_from_va_list(request_signature(proxy, opcode),
+ 				 args, WL_CLOSURE_MAX_ARGS, ap);
+ 	va_end(ap);
+ 
+@@ -1007,7 +1041,7 @@
+ 	va_list ap;
+ 
+ 	va_start(ap, interface);
+-	wl_argument_from_va_list(proxy->object.interface->methods[opcode].signature,
++	wl_argument_from_va_list(request_signature(proxy, opcode),
+ 				 args, WL_CLOSURE_MAX_ARGS, ap);
+ 	va_end(ap);
+ 
+@@ -1046,7 +1080,7 @@
+ 	va_list ap;
+ 
+ 	va_start(ap, version);
+-	wl_argument_from_va_list(proxy->object.interface->methods[opcode].signature,
++	wl_argument_from_va_list(request_signature(proxy, opcode),
+ 				 args, WL_CLOSURE_MAX_ARGS, ap);
+ 	va_end(ap);
+ 

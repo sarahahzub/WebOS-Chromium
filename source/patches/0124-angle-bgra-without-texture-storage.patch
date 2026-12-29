@@ -1,0 +1,124 @@
+# why: On webOS 3.4 TVs with a PowerVR GPU the screen flickered without end. Since 159 ANGLE rebuilds every texture on
+# PowerVR with glTexStorage2D, also the BGRA ones the browser draws itself with. This driver knows BGRA only for
+# glTexImage2D and refused each of them. BGRA textures keep their plain levels on such a driver now; all others, so
+# everything a page can create with WebGL, stay with the workaround.
+diff --git a/src/third_party/angle/src/libANGLE/renderer/gl/TextureGL.cpp b/src/third_party/angle/src/libANGLE/renderer/gl/TextureGL.cpp
+--- a/src/third_party/angle/src/libANGLE/renderer/gl/TextureGL.cpp
++++ b/src/third_party/angle/src/libANGLE/renderer/gl/TextureGL.cpp
+@@ -194,6 +194,15 @@ struct ScopedFramebufferGL : angle::NonCopyable
+     GLuint id = 0;
+ };
+ 
++// webOS: GL_BGRA8_EXT is a glTexStorage* format only with one of these extensions. The PowerVR
++// driver of webOS 3 has GL_EXT_texture_format_BGRA8888 alone and answers with GL_INVALID_ENUM.
++bool SupportsTexStorageFormat(const FunctionsGL *functions, GLenum nativeInternalFormat)
++{
++    return nativeInternalFormat != GL_BGRA8_EXT || functions->standard != STANDARD_GL_ES ||
++           functions->hasGLESExtension("GL_EXT_texture_storage") ||
++           functions->hasGLESExtension("GL_APPLE_texture_format_BGRA8888");
++}
++
+ bool NeedsShaderCopyForVirtualMipchain(const gl::FramebufferAttachment *readBuffer,
+                                        GLenum dstSizedInternalFormat)
+ {
+@@ -267,6 +276,10 @@ void TextureGL::onDestroy(const gl::Context *context)
+ 
+ bool TextureGL::isVirtualMipchainType() const
+ {
++    if (mKeepsNativeMipchain)
++    {
++        return false;
++    }
+     switch (getType())
+     {
+         case gl::TextureType::_2D:
+@@ -280,6 +293,38 @@ bool TextureGL::isVirtualMipchainType() const
+     }
+ }
+ 
++// webOS: called before a level (or the whole storage) is defined. A texture whose format has no
++// glTexStorage* gets plain glTexImage* levels, as without the workaround. WebGL has no BGRA
++// textures, so all textures a page defines stay with the workaround.
++angle::Result TextureGL::selectMipchainKind(const gl::Context *context, GLenum nativeInternalFormat)
++{
++    if (!GetFeaturesGL(context).virtualizeBaseLevelAndMipchain.enabled)
++    {
++        return angle::Result::Continue;
++    }
++    const bool keepNative =
++        !SupportsTexStorageFormat(GetFunctionsGL(context), nativeInternalFormat);
++    if (keepNative == mKeepsNativeMipchain)
++    {
++        return angle::Result::Continue;
++    }
++    if (mVirtualMipChain.has_value() || mKeepsNativeMipchain)
++    {
++        // Levels of the other kind cannot be kept.
++        ANGLE_TRY(recreateTexture(context));
++    }
++    else if (mState.getEffectiveBaseLevel() != 0)
++    {
++        // The workaround has only noted the base level; the driver needs it now.
++        mAppliedBaseLevel = 0;
++        mLocalDirtyBits.set(gl::Texture::DIRTY_BIT_BASE_LEVEL);
++        mLocalDirtyBits.set(gl::Texture::DIRTY_BIT_MAX_LEVEL);
++        onStateChange(angle::SubjectMessage::DirtyBitsFlagged);
++    }
++    mKeepsNativeMipchain = keepNative;
++    return angle::Result::Continue;
++}
++
+ TextureGL::NativeLevelTarget TextureGL::getNativeLevelTarget(gl::TextureTarget target,
+                                                              size_t level,
+                                                              bool invalidateCpuData) const
+@@ -1303,6 +1348,10 @@ angle::Result TextureGL::setImageHelper(const gl::Context *context,
+     nativegl::TexImageFormat texImageFormat =
+         nativegl::GetTexImageFormat(functions, features, internalFormat, format, type);
+ 
++    ANGLE_TRY(selectMipchainKind(
++        context, nativegl::GetTexStorageFormat(functions, features,
++                                               originalInternalFormatInfo.sizedInternalFormat)
++                     .internalFormat));
+     if (features.virtualizeBaseLevelAndMipchain.enabled && isVirtualMipchainType())
+     {
+         nativegl::TexStorageFormat texStorageFormat = nativegl::GetTexStorageFormat(
+@@ -2823,6 +2872,7 @@ angle::Result TextureGL::setStorage(const gl::Context *context,
+     nativegl::TexStorageFormat texStorageFormat =
+         nativegl::GetTexStorageFormat(functions, features, internalFormat);
+ 
++    ANGLE_TRY(selectMipchainKind(context, texStorageFormat.internalFormat));
+     if (features.virtualizeBaseLevelAndMipchain.enabled && isVirtualMipchainType())
+     {
+         clearVirtualLevels(context);
+@@ -2881,7 +2931,8 @@ angle::Result TextureGL::setStorage(const gl::Context *context,
+     if (nativegl::UseTexImage2D(getType()))
+     {
+         ASSERT(size.depth == 1);
+-        if (functions->texStorage2D)
++        if (functions->texStorage2D &&
++            SupportsTexStorageFormat(functions, texStorageFormat.internalFormat))
+         {
+             ANGLE_GL_TRY_ALWAYS_CHECK(
+                 context,
+diff --git a/src/third_party/angle/src/libANGLE/renderer/gl/TextureGL.h b/src/third_party/angle/src/libANGLE/renderer/gl/TextureGL.h
+--- a/src/third_party/angle/src/libANGLE/renderer/gl/TextureGL.h
++++ b/src/third_party/angle/src/libANGLE/renderer/gl/TextureGL.h
+@@ -321,6 +321,7 @@ class TextureGL : public TextureImpl
+     };
+ 
+     bool isVirtualMipchainType() const;
++    angle::Result selectMipchainKind(const gl::Context *context, GLenum nativeInternalFormat);
+     angle::Result allocateTexStorage(const gl::Context *context,
+                                      GLuint texID,
+                                      gl::TextureType type,
+@@ -462,6 +463,10 @@ class TextureGL : public TextureImpl
+     // workaround; std::nullopt when the workaround is inactive or the texture was just reset.
+     std::optional<VirtualMipChain> mVirtualMipChain;
+ 
++    // webOS: set while this texture has a format the driver has no glTexStorage* for. The
++    // virtualizeBaseLevelAndMipchain workaround is off for it then.
++    bool mKeepsNativeMipchain = false;
++
+     gl::Texture::DirtyBits mLocalDirtyBits;
+ 
+     // All dirty bits ever sychronized by this texture OR'd together. Used to know what state needs

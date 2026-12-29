@@ -1,15 +1,16 @@
 #!/bin/bash
-# package.sh VARIANT VERSION SOURCE_REPO SHA: browser/browser.tar.zst + launcher/cnrun + NSS -> ipk/<id>_<version>_arm.ipk
+# package.sh VARIANT VERSION SOURCE_REPO SHA: browser/browser.tar.zst + launcher/cnrun + NSS + old-tv-libs/ -> ipk/<id>_<version>_arm.ipk
 #   VARIANT is "default": the app id and title from config.env
 set -euo pipefail
 V=$1 VER=$2 REPO=$3 SHA=$4
 S=$GITHUB_WORKSPACE/wc/source
 (cd browser && sha256sum -c SHA256SUMS)
 strings launcher/cnrun | grep -q "Press Back again to exit" || { echo "launcher looks wrong"; exit 1; }
+command -v arm-linux-gnueabi-strip > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq binutils-arm-linux-gnueabi > /dev/null; }
 rm -rf nss ipk; mkdir -p nss ipk
 zstd -dc /home/runner/cnci/nss/nss.tar.zst | tar -C nss -xf - lib nss-report.txt
 python3 "$S/package/mkipk.py" --browser "$PWD/browser/browser.tar.zst" --version "$VER" --launcher "$PWD/launcher/cnrun" \
-	--requires "glibc=2.24,webos=webOS 4.4" --lib-dir "$PWD/nss/lib" --out "$PWD/ipk"
+	--old-tv-libs "$PWD/old-tv-libs" --lib-dir "$PWD/nss/lib" --out "$PWD/ipk"
 # ipk/ holds only the IPK (artifact webos-chromium-<version>); everything else goes to extra/, which the Result job
 # puts into the logs artifact
 rm -rf extra; mkdir -p extra

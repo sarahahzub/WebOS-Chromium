@@ -1,0 +1,162 @@
+# why: On a webOS 3.4 TV with a PowerVR GPU (#56) the whole window flashed while something on the page changed over a
+# video, such as YouTube's volume bubble. Two flushes for PowerVR, nothing changes for other GPUs:
+# - before a target other than the window is left (flushBeforeDrawFramebufferChange), taken over from newer ANGLE
+#   (crbug.com/584036299);
+# - before eglSwapBuffers (flushBeforeSwap): with LG's player no frame ended with a glFlush, unlike with software video,
+#   where nothing flashes.
+# To compare: browser.flags "--disable-angle-features=flushBeforeDrawFramebufferChange,flushBeforeSwap".
+diff --git a/src/third_party/angle/include/platform/autogen/FeaturesGL_autogen.h b/src/third_party/angle/include/platform/autogen/FeaturesGL_autogen.h
+--- a/src/third_party/angle/include/platform/autogen/FeaturesGL_autogen.h
++++ b/src/third_party/angle/include/platform/autogen/FeaturesGL_autogen.h
+@@ -500,6 +500,18 @@ struct FeaturesGL : FeatureSetBase
+         &members,
+     };
+ 
++    FeatureInfo flushBeforeDrawFramebufferChange = {
++        "flushBeforeDrawFramebufferChange",
++        FeatureCategory::OpenGLWorkarounds,
++        &members,
++    };
++
++    FeatureInfo flushBeforeSwap = {
++        "flushBeforeSwap",
++        FeatureCategory::OpenGLWorkarounds,
++        &members,
++    };
++
+     FeatureInfo disableMultisampledRenderToTexture = {
+         "disableMultisampledRenderToTexture",
+         FeatureCategory::OpenGLWorkarounds,
+diff --git a/src/third_party/angle/include/platform/gl_features.json b/src/third_party/angle/include/platform/gl_features.json
+--- a/src/third_party/angle/include/platform/gl_features.json
++++ b/src/third_party/angle/include/platform/gl_features.json
+@@ -656,6 +656,23 @@
+             ],
+             "issue": "http://crbug.com/1181068"
+         },
++        {
++            "name": "flush_before_draw_framebuffer_change",
++            "category": "Workarounds",
++            "description": [
++                "Flush before switching away from a non-default draw framebuffer to avoid stale ",
++                "cross-framebuffer attachment state in IMG drivers."
++            ],
++            "issue": "https://crbug.com/584036299"
++        },
++        {
++            "name": "flush_before_swap",
++            "category": "Workarounds",
++            "description": [
++                "webOS 3: a frame can be shown before the PowerVR driver has finished it unless it is ",
++                "flushed before the swap."
++            ]
++        },
+         {
+             "name": "disable_multisampled_render_to_texture",
+             "category": "Workarounds",
+diff --git a/src/third_party/angle/src/libANGLE/renderer/gl/StateManagerGL.cpp b/src/third_party/angle/src/libANGLE/renderer/gl/StateManagerGL.cpp
+--- a/src/third_party/angle/src/libANGLE/renderer/gl/StateManagerGL.cpp
++++ b/src/third_party/angle/src/libANGLE/renderer/gl/StateManagerGL.cpp
+@@ -2137,8 +2137,29 @@ angle::Result StateManagerGL::setPixelPackBuffer(const gl::Context *context,
+     return angle::Result::Continue;
+ }
+ 
++bool StateManagerGL::willFlushBeforeBindFramebuffer(GLenum type, GLuint framebuffer) const
++{
++    return type != GL_READ_FRAMEBUFFER && mState.framebuffers[angle::FramebufferBindingDraw] != 0 &&
++           mState.framebuffers[angle::FramebufferBindingDraw] != framebuffer &&
++           mFeatures.flushBeforeDrawFramebufferChange.enabled;
++}
++
+ void StateManagerGL::bindFramebuffer(GLenum type, GLuint framebuffer)
+ {
++    if (willFlushBeforeBindFramebuffer(type, framebuffer))
++    {
++        // Flush pending rendering on the outgoing draw framebuffer while still bound.
++        if (mFunctions->fenceSync != nullptr)
++        {
++            forcefullyFlush();
++        }
++        else
++        {
++            // webOS: without fences forcefullyFlush() waits for the GPU, far too slow for this place.
++            mFunctions->flush();
++        }
++    }
++
+     bool framebufferChanged = false;
+     switch (type)
+     {
+diff --git a/src/third_party/angle/src/libANGLE/renderer/gl/StateManagerGL.h b/src/third_party/angle/src/libANGLE/renderer/gl/StateManagerGL.h
+--- a/src/third_party/angle/src/libANGLE/renderer/gl/StateManagerGL.h
++++ b/src/third_party/angle/src/libANGLE/renderer/gl/StateManagerGL.h
+@@ -277,6 +277,7 @@ class StateManagerGL final : angle::NonCopyable
+                           GLenum access,
+                           GLenum format);
+     void bindFramebuffer(GLenum type, GLuint framebuffer);
++    bool willFlushBeforeBindFramebuffer(GLenum type, GLuint framebuffer) const;
+     void forcefullyFlush();
+     void bindRenderbuffer(GLenum type, GLuint renderbuffer);
+     void bindTransformFeedback(GLenum type, GLuint transformFeedback);
+diff --git a/src/third_party/angle/src/libANGLE/renderer/gl/egl/SurfaceEGL.cpp b/src/third_party/angle/src/libANGLE/renderer/gl/egl/SurfaceEGL.cpp
+--- a/src/third_party/angle/src/libANGLE/renderer/gl/egl/SurfaceEGL.cpp
++++ b/src/third_party/angle/src/libANGLE/renderer/gl/egl/SurfaceEGL.cpp
+@@ -10,10 +10,24 @@
+ 
+ #include "common/debug.h"
+ #include "libANGLE/Display.h"
++#include "libANGLE/renderer/gl/FunctionsGL.h"
++#include "libANGLE/renderer/gl/renderergl_utils.h"
++#include "platform/autogen/FeaturesGL_autogen.h"
+ 
+ namespace rx
+ {
+ 
++namespace
++{
++void FlushBeforeSwap(const gl::Context *context)
++{
++    if (context != nullptr && GetFeaturesGL(context).flushBeforeSwap.enabled)
++    {
++        GetFunctionsGL(context)->flush();
++    }
++}
++}  // anonymous namespace
++
+ SurfaceEGL::SurfaceEGL(const egl::SurfaceState &state, const FunctionsEGL *egl, EGLConfig config)
+     : SurfaceGL(state),
+       mEGL(egl),
+@@ -39,6 +53,7 @@ egl::Error SurfaceEGL::makeCurrent(const gl::Context *context)
+ 
+ egl::Error SurfaceEGL::swap(const gl::Context *context, SurfaceSwapFeedback *feedback)
+ {
++    FlushBeforeSwap(context);
+     egl::Display::GetCurrentThreadUnlockedTailCall()->add(
+         [egl = mEGL, surface = mSurface](void *resultOut) {
+             ANGLE_UNUSED_VARIABLE(resultOut);
+@@ -52,6 +67,7 @@ egl::Error SurfaceEGL::swapWithDamage(const gl::Context *context,
+                                       EGLint n_rects,
+                                       SurfaceSwapFeedback *feedback)
+ {
++    FlushBeforeSwap(context);
+     if (mHasSwapBuffersWithDamage)
+     {
+         egl::Display::GetCurrentThreadUnlockedTailCall()->add(
+diff --git a/src/third_party/angle/src/libANGLE/renderer/gl/renderergl_utils.cpp b/src/third_party/angle/src/libANGLE/renderer/gl/renderergl_utils.cpp
+--- a/src/third_party/angle/src/libANGLE/renderer/gl/renderergl_utils.cpp
++++ b/src/third_party/angle/src/libANGLE/renderer/gl/renderergl_utils.cpp
+@@ -2592,6 +2592,14 @@ void InitializeFeatures(const FunctionsGL *functions, angle::FeaturesGL *feature
+     ANGLE_FEATURE_CONDITION(features, flushOnFramebufferChange,
+                             IsApple() && Has9thGenIntelGPU(systemInfo));
+ 
++    // Force a flush before switching away from a non-default draw framebuffer to avoid stale
++    // cross-framebuffer attachment state in IMG drivers.
++    // https://crbug.com/584036299
++    ANGLE_FEATURE_CONDITION(features, flushBeforeDrawFramebufferChange, isPowerVR);
++
++    // webOS 3: a frame can be shown before the driver has finished it.
++    ANGLE_FEATURE_CONDITION(features, flushBeforeSwap, isPowerVR);
++
+     // Disable GL_EXT_multisampled_render_to_texture on a bunch of different configurations:
+ 
+     // http://crbug.com/490379

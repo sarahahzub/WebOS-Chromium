@@ -131,9 +131,24 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: launcher, path: launcher/cnrun, retention-days: 30 }
 
+  old_tv_libs:
+    name: Libraries for webOS 3.4 to 4.3 (build-libs.sh)
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ github.repository }}", ref: "${{ needs.resolve.outputs.sha }}", path: wc }
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-arm-linux-gnueabi libwayland-bin meson ninja-build bison pkg-config > /dev/null
+          bash wc/source/tools/legacy/build-libs.sh "$PWD/libs"
+          mkdir old-tv-libs && cp -r libs/out libs/licenses old-tv-libs/ && sha256sum old-tv-libs/out/*
+      - uses: actions/upload-artifact@v4
+        with: { name: old-tv-libs, path: old-tv-libs, retention-days: 30 }
+
   default:
-    name: Browser (ARMv7, every TV from webOS 4.4)
-    needs: [resolve, tools, nss, launcher]
+    name: Browser (ARMv7, every TV from webOS 3.4)
+    needs: [resolve, tools, nss, launcher, old_tv_libs]
     permissions: { contents: read, actions: read, id-token: write, attestations: write }
     uses: ./.github/workflows/variant.yml
     with:

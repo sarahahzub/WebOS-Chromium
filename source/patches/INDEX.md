@@ -65,6 +65,8 @@ or are no longer needed.
 | `0101-webos-long-page-title.patch` | A Wayland message holds at most 4096 bytes, and the title goes to the TV in one. |
 | `0102-webos-desktop-user-agent.patch` | Neva's Chromium says "Web0S; Linux" in the user agent. |
 | `0103-webos-wasm-memory-limit.patch` | Some pages ask for very large WebAssembly memories, such as 512 MB for a key derivation at sign-in. |
+| `0104-webos-output-without-done.patch` | The browser starts on webOS 3 (#56). |
+| `0106-webos-buffer-scale-only-when-changed.patch` | LG's webOS 3.9 compositor announces wl_compositor version 3 but has no handler for this version 3 request. libwayland-server then aborts ("listener function for opcode 8 of wl_surface is NULL") and the TV's whole window system restarts, seconds after the browser's first picture. |
 | `0107-webos-script-text-changes-once.patch` | Neva reports the field's text to the TV's keyboard on every change of the caret outside of key presses. |
 | `0108-webos-live-video-decoder.patch` | Live video (WebRTC: Xbox Cloud Gaming, calls) was decoded in software, on one CPU core: media streams don't go through media::Renderer, where patch 0023 hands ordinary video to the TV's decoder (issue #57). |
 | `0111-webos-popups-as-tabs.patch` | Sign-in windows (Google, Facebook and others) closed the browser, as it seemed (issue #58): the pop-up was a second window over the whole screen, and when it closed after "Continue", LG's compositor went to the Home screen instead of back to the page. |
@@ -73,6 +75,8 @@ or are no longer needed.
 | `0115-webos-remote-keys-with-keyboard.patch` | Once LG's keyboard has been open in a text field, the TV sends the remote's keys through its keyboard service, as keysyms, until another element is selected. |
 | `0116-webos-arrow-keys-in-pages.patch` | The remote's arrows reach the links and controls of a page and find a way out of it. |
 | `0121-webos-delete-downloaded-files.patch` | "Delete from history" on the downloads page only takes the entry off the list; the file stays. |
+| `0124-angle-bgra-without-texture-storage.patch` | On webOS 3.4 TVs with a PowerVR GPU the screen flickered without end. |
+| `0126-angle-powervr-flush.patch` | On a webOS 3.4 TV with a PowerVR GPU (#56) the whole window flashed while something on the page changed over a video, such as YouTube's volume bubble. |
 | `0128-rust-arm-fpu-and-thumb.patch` | Everything written in Rust ran without the TV's FPU and with the larger ARM instructions. |
 | `0129-webos-site-user-agent.patch` | TV Tools set the user agent of websites with a declarativeNetRequest rule. |
 | `0130-webos-link-time-optimisation.patch` | The program was linked without optimisation across source files, because Linux's settings for it made it 13 MB bigger. |

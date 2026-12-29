@@ -1,0 +1,24 @@
+# 0106 webOS: wl_surface.set_buffer_scale is sent only when the scale changes.
+# why: LG's webOS 3.9 compositor announces wl_compositor version 3 but has no handler for this version 3 request.
+# libwayland-server then aborts ("listener function for opcode 8 of wl_surface is NULL") and the TV's whole window system
+# restarts, seconds after the browser's first picture. The scale is 1 on these TVs, which is what a new surface has anyway.
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_surface.cc b/src/ui/ozone/platform/wayland/host/wayland_surface.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_surface.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_surface.cc
+@@ -318,8 +318,14 @@ void WaylandSurface::set_surface_buffer_scale(float scale) {
+       // surface scaling is disabled.
+       const float wayland_scale = GetWaylandScale(state_);
+       CHECK_GE(wayland_scale, 1.f);
+-      wl_surface_set_buffer_scale(surface_.get(),
+-                                  static_cast<int32_t>(wayland_scale));
++      // chromium-native (patch 0106): only a change is sent, as in
++      // ApplyPendingState(). LG's compositor on webOS 3 offers wl_surface
++      // version 3 without a handler for this request and aborts on it, which
++      // takes the TV's whole interface down. A new surface has scale 1.
++      if (surface_scale_set_ != static_cast<int32_t>(wayland_scale)) {
++        surface_scale_set_ = static_cast<int32_t>(wayland_scale);
++        wl_surface_set_buffer_scale(surface_.get(), surface_scale_set_);
++      }
+     }
+   }
+ }
