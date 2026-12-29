@@ -3,10 +3,11 @@
 #   themselves, shadow DOM, check boxes drawn by their label, tabs and menu entries. It scrolls in useful steps, keeps clear
 #   of headers, cookie bars and what a dialog covers, and tries the next one when the page refuses the focus. The selection
 #   has a clear frame on every page.
-# - Fields give the arrows back. In a text field Up goes to the page only inside its suggestions; in menus, lists, tabs and
-#   radio buttons only while there is an entry in that direction; an arrow leaves edited text when the caret can't move
+# - Fields give the arrows back. In a text field Up goes to the page only inside its suggestions; in menus, lists and
+#   tabs only while there is an entry in that direction, on radio buttons never, OK chooses; an arrow leaves edited text when the caret can't move
 #   further; one that the page keeps without any effect goes to spatial navigation at the next press. OK opens the calendar
-#   of a date field. Games and players keep their arrows.
+#   of a date field, and goes into the text field of a chosen radio button. Games keep their arrows. On a page with a
+#   large video Up and Down leave the player, and Left and Right are the player's only while it is selected.
 # - Pages with overscroll-behavior or snap points: an arrow with nothing left to scroll is handed on instead of counting as
 #   used, so Up reaches the toolbar.
 diff --git a/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc b/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc
@@ -225,7 +226,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
  
  #include "base/auto_reset.h"
  #include "base/notreached.h"
-@@ -14,30 +16,50 @@
+@@ -14,30 +16,54 @@
  #include "third_party/blink/public/mojom/input/focus_type.mojom-blink.h"
  #include "third_party/blink/public/mojom/manifest/display_mode.mojom-blink.h"
  #include "third_party/blink/public/platform/platform.h"
@@ -234,7 +235,9 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
  #include "third_party/blink/renderer/core/dom/element.h"
 +#include "third_party/blink/renderer/core/dom/element_traversal.h"
  #include "third_party/blink/renderer/core/dom/events/simulated_click_options.h"
++#include "third_party/blink/renderer/core/dom/flat_tree_traversal.h"
  #include "third_party/blink/renderer/core/dom/focus_params.h"
++#include "third_party/blink/renderer/core/dom/shadow_root.h"
  #include "third_party/blink/renderer/core/editing/editing_utilities.h"
  #include "third_party/blink/renderer/core/editing/editor.h"
 +#include "third_party/blink/renderer/core/editing/frame_selection.h"
@@ -244,6 +247,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
  #include "third_party/blink/renderer/core/frame/local_frame.h"
 +#include "third_party/blink/renderer/core/frame/local_frame_view.h"
  #include "third_party/blink/renderer/core/frame/settings.h"
++#include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
 +#include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
 +#include "third_party/blink/renderer/core/html/forms/html_button_element.h"
 +#include "third_party/blink/renderer/core/html/forms/html_form_control_element.h"
@@ -252,6 +256,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +#include "third_party/blink/renderer/core/html/forms/text_control_inner_elements.h"
 +#include "third_party/blink/renderer/core/html/html_body_element.h"
  #include "third_party/blink/renderer/core/html/html_dialog_element.h"
++#include "third_party/blink/renderer/core/html/html_frame_owner_element.h"
 +#include "third_party/blink/renderer/core/html/html_html_element.h"
 +#include "third_party/blink/renderer/core/html/media/html_video_element.h"
 +#include "third_party/blink/renderer/core/html_names.h"
@@ -276,7 +281,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
  #include "ui/events/keycodes/dom/keycode_converter.h"
  
  #if BUILDFLAG(IS_NEVA_APPRUNTIME)
-@@ -231,6 +253,400 @@ bool KeyboardEventManager::HandleAccessKey(const WebKeyboardEvent& evt) {
+@@ -231,6 +257,539 @@ bool KeyboardEventManager::HandleAccessKey(const WebKeyboardEvent& evt) {
    return true;
  }
  
@@ -290,14 +295,18 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +//  1. Text field: Up belongs to the page only while it takes back a Down that
 +//     the page used, that is, inside the suggestions. An arrow that the page
 +//     kept without changing anything leaves too.
-+//  2. Menu, list, tabs, radio buttons: while there is another entry in that
-+//     direction. Slider: only along it. Button of a closed menu: never.
++//  2. Menu, list, tabs: while there is another entry in that direction. Slider:
++//     only along it. Button of a closed menu: never. Radio buttons: never, as
++//     for <input type=radio>: the page would choose every one on the way. OK
++//     chooses, and OK on the chosen one goes into its text field.
 +//  3. Another control: once the page kept an arrow without effect, the next
 +//     press leaves; three presses where the page changes all the time by
 +//     itself. After two such controls that arrow leaves on every link and
 +//     button of the page.
 +//  4. Nothing selected: only when the page kept the arrow and nothing changed.
 +//     Players, canvases and games that use the arrows keep them.
++//  5. Page with a large video, outside full screen: Up and Down leave the
++//     player, Left and Right are the player's only while it is selected.
 +namespace {
 +
 +struct TvState {
@@ -359,8 +368,13 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +      for (int& count : useless_) {
 +        count = 0;
 +      }
++      unused_ = false;
 +    }
 +    const int key = event.windows_key_code;
++    if (LeavesPlayer(*element, key)) {
++      Forget();
++      return true;
++    }
 +    if (key != key_) {
 +      Forget();
 +      key_ = key;
@@ -386,6 +400,8 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +      if (key == VKEY_UP && downs_ <= 0 && IsAtTopOfEditor(frame, *element)) {
 +        return true;
 +      }
++    } else if (element->FastGetAttribute(html_names::kRoleAttr) == "radio") {
++      return true;
 +    } else if (IsVisibleControl(*element)) {
 +      const bool plain = !HasPopup(*element);
 +      leaves_ = LeavesGroup(*element, key) || idle_ ||
@@ -398,7 +414,11 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +
 +  // After the page had it. `kept`: a script called preventDefault().
 +  void Sent(const WebKeyboardEvent& event, bool kept) {
-+    if (!element_ || !IsArrow(event) || !kept) {
++    if (!element_ || !IsArrow(event)) {
++      return;
++    }
++    unused_ = !kept;
++    if (!kept) {
 +      return;
 +    }
 +    const int key = event.windows_key_code;
@@ -415,6 +435,46 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +                          blink::BindOnce(&TvArrows::Check,
 +                                          WrapWeakPersistent(this), serial_),
 +                          base::Milliseconds(150));
++  }
++
++  // OK on a radio button that is already chosen changes nothing. If its entry
++  // has a text field ("Enter custom web address"), that is what is meant.
++  static bool EntersField(Node* node, const WebKeyboardEvent& event) {
++    auto* element = DynamicTo<Element>(node);
++    if (!element || event.windows_key_code != VKEY_RETURN ||
++        (event.GetModifiers() & WebInputEvent::kKeyModifiers)) {
++      return false;
++    }
++    // The button may be inside a custom element, which is then the entry.
++    const Element* button = element;
++    Element* entry = element;
++    if (const Element* inner =
++            SpatialNavigationController::RadioButtonIn(*element)) {
++      button = inner;
++    } else if (const ShadowRoot* around = element->ContainingShadowRoot();
++               around && !around->IsUserAgent()) {
++      entry = &around->host();
++    }
++    if (button->FastGetAttribute(html_names::kRoleAttr) != "radio" ||
++        button->FastGetAttribute(html_names::kAriaCheckedAttr) != "true") {
++      return false;
++    }
++    for (Node& inner : FlatTreeTraversal::DescendantsOf(*entry)) {
++      if (GroupOf(inner) && &inner != button) {
++        return false;  // more than one entry
++      }
++      auto* field = DynamicTo<HTMLInputElement>(inner);
++      if (field && field->IsTextField() && !field->IsDisabledFormControl() &&
++          field->GetLayoutObject() &&
++          !field->GetLayoutObject()->AbsoluteBoundingBoxRect().IsEmpty()) {
++        field->Focus(FocusParams(SelectionBehaviorOnFocus::kReset,
++                                 mojom::blink::FocusType::kSpatialNavigation,
++                                 nullptr, FocusOptions::Create(),
++                                 FocusTrigger::kUserGesture));
++        return true;
++      }
++    }
++    return false;
 +  }
 +
 + private:
@@ -551,28 +611,113 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +           element.FastHasAttribute(html_names::kAriaActivedescendantAttr);
 +  }
 +
++  static float Area(const gfx::Size& size) {
++    return static_cast<float>(size.width()) * size.height();
++  }
++
++  static float Area(const Element& element) {
++    const LayoutObject* layout = element.GetLayoutObject();
++    return layout ? Area(layout->AbsoluteBoundingBoxRect().size()) : 0;
++  }
++
 +  // A large picture the page draws itself, or a video.
 +  static bool HasStage(Document& document) {
 +    const LocalFrameView* view = document.View();
 +    if (!view) {
 +      return true;
 +    }
-+    const auto area = [](const gfx::Size& size) {
-+      return static_cast<float>(size.width()) * size.height();
-+    };
-+    const float quarter = area(view->Size()) / 4;
++    const float quarter = Area(view->Size()) / 4;
 +    for (Element& element : ElementTraversal::DescendantsOf(document)) {
 +      if ((IsA<HTMLCanvasElement>(element) || IsA<HTMLVideoElement>(element)) &&
-+          element.GetLayoutObject() &&
-+          area(element.GetLayoutObject()->AbsoluteBoundingBoxRect().size()) >
-+              quarter) {
++          Area(element) > quarter) {
 +        return true;
 +      }
 +    }
 +    return false;
 +  }
 +
++  // The large video of a page that has more to show than the video. None in
++  // full screen, and none that stays in place while the page scrolls.
++  static Element* PageVideo(Document& document) {
++    if (!document.View() || Fullscreen::FullscreenElementFrom(document)) {
++      return nullptr;
++    }
++    const float quarter = Area(document.View()->Size()) / 4;
++    for (Element& element : ElementTraversal::DescendantsOf(document)) {
++      if (!IsA<HTMLVideoElement>(element) || Area(element) <= quarter) {
++        continue;
++      }
++      // A player in a frame: the frame's place in the page.
++      const Element* placed = &element;
++      while (const Element* owner = placed->GetDocument().LocalOwner()) {
++        placed = owner;
++      }
++      Document& page = placed->GetDocument();
++      if (!page.GetFrame()->IsMainFrame()) {
++        return &element;  // the page around it is another process
++      }
++      LocalFrameView* view = page.View();
++      const ScrollableArea* area = view ? view->GetScrollableArea() : nullptr;
++      const bool scrolls =
++          area && area->MaximumScrollOffset().y() * 10 >= view->Size().height();
++      return scrolls && !IsFixed(*placed) &&
++                     !Fullscreen::FullscreenElementFrom(page)
++                 ? &element
++                 : nullptr;
++    }
++    return nullptr;
++  }
++
++  static bool IsFixed(const Element& element) {
++    for (const LayoutObject* layout = element.GetLayoutObject(); layout;
++         layout = layout->Container()) {
++      if (layout->IsFixedPositioned()) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // The video itself, or something in or around it that isn't much larger.
++  static bool IsInPlayer(Element& element, Element& video) {
++    const float limit = Area(video) * 2;
++    for (Element* around = &element;
++         around && !IsA<HTMLBodyElement>(*around) &&
++         !IsA<HTMLHtmlElement>(*around) && Area(*around) <= limit;
++         around = FlatTreeTraversal::ParentElement(*around)) {
++      if (FlatTreeTraversal::Contains(*around, video)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Players take every arrow of the page: to seek and for the volume.
++  bool LeavesPlayer(Element& element, int key) const {
++    const AtomicString& role = element.FastGetAttribute(html_names::kRoleAttr);
++    if (IsA<HTMLBodyElement>(element) || IsA<HTMLHtmlElement>(element) ||
++        IsRootEditableElement(element) || GroupOf(element) ||
++        role == "slider" || role == "spinbutton" || role == "scrollbar" ||
++        role == "gridcell" || role == "application" ||
++        (IsA<HTMLFormControlElement>(element) &&
++         !IsA<HTMLButtonElement>(element))) {
++      return false;
++    }
++    const bool upright = key == VKEY_UP || key == VKEY_DOWN;
++    if (!upright && !unused_) {
++      return false;
++    }
++    Element* video = PageVideo(element.GetDocument());
++    return video && IsInPlayer(element, *video) == upright;
++  }
++
 +  // Which kind of group an entry belongs to.
++  static const char* GroupOf(const Node& node) {
++    const auto* element = DynamicTo<Element>(node);
++    return element ? GroupOf(element->FastGetAttribute(html_names::kRoleAttr))
++                   : nullptr;
++  }
++
 +  static const char* GroupOf(const AtomicString& role) {
 +    if (role == "tab") {
 +      return "tablist";
@@ -615,24 +760,22 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +    if (key == VKEY_DOWN && !expanded.IsNull() && is_menu) {
 +      return false;
 +    }
-+    Element* around = element.ParentOrShadowHostElement();
++    // Custom elements: the entries are in shadow trees and slots.
++    Element* around = FlatTreeTraversal::ParentElement(element);
 +    while (around) {
 +      const AtomicString& name =
 +          around->FastGetAttribute(html_names::kRoleAttr);
 +      if (name == group || (is_menu && name == "menubar")) {
 +        break;
 +      }
-+      around = around->ParentOrShadowHostElement();
++      around = FlatTreeTraversal::ParentElement(*around);
 +    }
 +    if (!around || !element.GetLayoutObject()) {
 +      return false;
 +    }
 +    const gfx::Rect from = element.GetLayoutObject()->AbsoluteBoundingBoxRect();
-+    for (Element& other : ElementTraversal::DescendantsOf(*around)) {
-+      const AtomicString& other_role =
-+          other.FastGetAttribute(html_names::kRoleAttr);
-+      const char* other_group =
-+          other_role.IsNull() ? nullptr : GroupOf(other_role);
++    for (Node& other : FlatTreeTraversal::DescendantsOf(*around)) {
++      const char* other_group = GroupOf(other);
 +      if (&other == &element || !other.GetLayoutObject() || !other_group ||
 +          std::string_view(other_group) != group) {
 +        continue;
@@ -669,6 +812,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +  bool kept_ = false;
 +  bool idle_ = false;
 +  bool leaves_ = false;
++  bool unused_ = false;  // the page didn't keep the last arrow
 +};
 +
 +}  // namespace
@@ -677,7 +821,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
  WebInputEventResult KeyboardEventManager::KeyEvent(
      const WebKeyboardEvent& initial_key_event) {
    base::AutoReset<bool> is_handling_key_event(&is_handling_key_event_, true);
-@@ -394,8 +810,28 @@ WebInputEventResult KeyboardEventManager::KeyEvent(
+@@ -394,8 +953,31 @@ WebInputEventResult KeyboardEventManager::KeyEvent(
          node->UpdateHadKeyboardEvent(*event);
        }
  
@@ -687,6 +831,9 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +      // chromium-native (patch 0116): see TvArrows.
 +      const bool tv_arrows = IsSpatialNavigationEnabled(frame_) &&
 +                             !frame_->GetDocument()->InDesignMode();
++      if (tv_arrows && TvArrows::EntersField(node, web_event)) {
++        return WebInputEventResult::kHandledSystem;
++      }
 +      if (tv_arrows && TvArrows::Get().SkipsPage(*frame_, node, web_event)) {
 +        return frame_->GetPage()
 +                       ->GetSpatialNavigationController()
@@ -708,7 +855,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
          break;
        }
  
-@@ -477,7 +913,28 @@ void KeyboardEventManager::DefaultKeyboardEventHandler(
+@@ -477,7 +1059,28 @@ void KeyboardEventManager::DefaultKeyboardEventHandler(
        }
      }
  
@@ -1810,7 +1957,7 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
    // TODO(bokan): Can we get better screen coordinates?
    gfx::PointF event_position_screen = event_position;
    int click_count = 0;
-@@ -490,4 +1435,461 @@ Element* SpatialNavigationController::GetFocusedElement() const {
+@@ -490,4 +1435,484 @@ Element* SpatialNavigationController::GetFocusedElement() const {
    return frame->GetDocument()->FocusedElement();
  }
  
@@ -2105,12 +2252,35 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +  return true;
 +}
 +
++// static
++Element* SpatialNavigationController::RadioButtonIn(const Element& element) {
++  const ShadowRoot* root = element.AuthorShadowRoot();
++  if (!root || element.FastHasAttribute(html_names::kRoleAttr)) {
++    return nullptr;
++  }
++  Element* found = nullptr;
++  for (Element& inner : ElementTraversal::DescendantsOf(*root)) {
++    if (inner.FastGetAttribute(html_names::kRoleAttr) == "radio") {
++      if (found) {
++        return nullptr;
++      }
++      found = &inner;
++    }
++  }
++  return found;
++}
++
 +bool SpatialNavigationController::SelectForTv(Element* element,
 +                                              Element* box,
 +                                              const PhysicalRect& window) {
 +  Element* const before = GetFocusedElement();
 +  ClearFocusInExitedFrames(page_->GetFocusController().FocusedFrame(),
 +                           element->GetDocument().GetFrame());
++  // The frame is around the custom element, the button in it gets the keys.
++  if (Element* button = RadioButtonIn(*element);
++      button && button->IsFocusable()) {
++    element = button;
++  }
 +  element->Focus(FocusParams(SelectionBehaviorOnFocus::kReset,
 +                             mojom::blink::FocusType::kSpatialNavigation,
 +                             nullptr, FocusOptions::Create(),
@@ -2290,7 +2460,7 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
  
  namespace blink {
  
-@@ -33,7 +38,32 @@ class CORE_EXPORT SpatialNavigationController final
+@@ -33,7 +38,35 @@ class CORE_EXPORT SpatialNavigationController final
  
    void Trace(Visitor*) const;
  
@@ -2303,6 +2473,9 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +  bool IsTvFrameInside() const { return tv_frame_inside_; }
 +  static bool HasOtherTvFrame() { return other_tv_frame_; }
 +  void FocusLeft(const Element&);
++  // The radio button a custom element is made of, if there is exactly one in
++  // its shadow tree.
++  static Element* RadioButtonIn(const Element&);
 +#endif
 +
   private:
@@ -2323,7 +2496,7 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
    // Entry-point into SpatialNavigation advancement. Will return true if an
    // action (moving interest or scrolling), false otherwise.
    bool Advance(SpatialNavigationDirection direction);
-@@ -75,6 +105,7 @@ class CORE_EXPORT SpatialNavigationController final
+@@ -75,6 +108,7 @@ class CORE_EXPORT SpatialNavigationController final
    // we dispatch a mouse event outside of the page to simulate the pointer
    // leaving the page (and clearing hover, producing mouse leave).
    void DispatchMouseMoveAt(Element* element);
@@ -2331,7 +2504,7 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
  
    // Returns true if the element should be considered for navigation.
    bool IsValidCandidate(const Element* element) const;
-@@ -86,6 +117,23 @@ class CORE_EXPORT SpatialNavigationController final
+@@ -86,6 +120,23 @@ class CORE_EXPORT SpatialNavigationController final
    Element* GetFocusedElement() const;
  
    Member<Page> page_;
