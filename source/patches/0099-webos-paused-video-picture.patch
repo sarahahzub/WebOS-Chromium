@@ -1,0 +1,516 @@
+# why: The TV has one video decoder, and LG's player shows nothing before it has several frames.
+# - A video that is paused shows its picture after a seek and before it is first played: all frames up to the wanted place
+#   are sent, a few after it for the decoder's reorder delay, and silence with them. The frames keep their own times, and
+#   the launcher tells LG's player where to start. With a launcher that offers it (CN_NDL_HOLD=1) kPlay pauses LG's player
+#   at the wanted frame until play.
+# - A paused video asks the launcher before it takes the decoder (ASK) and gets it only if no other video is playing and
+#   none has been watched that it would replace, so previews, ads and playlists leave the playing video alone (#58). When it
+#   is started, it takes the decoder at once.
+# - The launcher tells a video that it has lost the decoder (LOST). When such a video is resumed, or when the other one
+#   stops (FREE), its player restarts at the same position with Chromium's own restart after a lost hardware decoder.
+# Launcher part: cnrun.c.
+diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/renderer/media/cn_ndl_renderer.cc
+--- a/src/content/renderer/media/cn_ndl_renderer.cc
++++ b/src/content/renderer/media/cn_ndl_renderer.cc
+@@ -78,6 +78,10 @@ struct AudioCfg {
+   int32_t codec, rate, channels, object_type;
+   uint32_t header_len;
+ };
++struct Open {
++  uint64_t token[2];
++  int32_t codec, width, height, audio_rate, audio_channels, start_ms;
++};
+ // kHdr, before kOpen, for PQ (HDR10) and HLG video: the stream's colour
+ // description (ISO/IEC 23001-8 code points, as in the codec's VUI) and, when
+ // the container or codec has it, its mastering display (SMPTE ST 2086: CIE 1931
+@@ -101,6 +105,14 @@ struct Dovi {
+   uint64_t token[2];
+   int32_t profile;
+ };
++// kPlay with on = 0 before the kOpen of a stream that starts paused: the
++// launcher pauses LG's player when the wanted frame is on the screen
++// (CN_NDL_HOLD=1). on = 1 lets it play on from there.
++enum : uint32_t { kPlay = 14 };
++struct Play {
++  uint64_t token[2];
++  int32_t on;
++};
+ struct Src {
+   uint64_t token[2];
+   int32_t w, h;
+@@ -274,6 +286,20 @@ bool ParseAsc(const std::vector<uint8_t>& asc, Adts* out) {
+ // a stream. On webOS 3 and 4 hardware video then stays off: g_cn_hw_failed is
+ // set, and renderers created after that use Chromium's software renderer.
+ constexpr uint32_t kNohw = 9;
++// The launcher sends LOST (type 16, zero length) when another video has taken
++// the TV's only decoder from this one.
++constexpr uint32_t kLost = 16;
++// kState tells the launcher whether this stream plays, and whether it ever has.
++// kAsk (same message) asks for the decoder for a paused video; the launcher
++// answers kAsk or kBusy, both of zero length.
++enum : uint32_t { kState = 18, kAsk = 19, kBusy = 20 };
++// The video that took the decoder from this one has stopped (zero length).
++// kBusy takes it back: it plays again, or another one has the decoder.
++constexpr uint32_t kFree = 21;
++struct State {
++  uint64_t token[2];
++  int32_t playing, played;
++};
+ std::atomic<bool> g_cn_hw_failed{false};
+ // webOS 5 and newer: when LG's player last refused a stream, by NdlCodec().
+ // Used on the media thread only.
+@@ -542,6 +568,7 @@ class CnNdlRenderer : public media::Renderer {
+     ++gen_;
+     started_ = false;
+     clock_.Stop();
++    asking_ = false;
+     pending_video_.reset();
+     audio_queue_.clear();
+     es_queue_.clear();
+@@ -581,6 +608,7 @@ class CnNdlRenderer : public media::Renderer {
+     clock_.Start(t);
+     open_wall_ = base::TimeTicks::Now();
+     last_video_ts_ = last_audio_end_ = t;
++    AskOrOpen(std::min<base::TimeDelta>(t, base::Seconds(60)));
+     RequestVideo();
+     Pump();
+     if (!ticking_) {
+@@ -596,9 +624,49 @@ class CnNdlRenderer : public media::Renderer {
+       fallback_->SetPlaybackRate(rate);
+       return;
+     }
++    if (rate > 0) {
++      wanted_speed_ = PlaybackSpeed(rate);
++      if (wanted_speed_ != 1.0 && es_audio_ && !drop_audio_) {
++        if (IsDolby(audio_config_.codec())) {
++          wanted_speed_ = 1.0;  // nothing here decodes it
++        } else {
++          pcm_only_->data = true;
++          Restart();
++          return;
++        }
++      }
++      UpdateSpeed();
++      played_ = true;
++      if (started_ && asking_) {
++        OpenNow();
++      }
++    }
++    // Another video took the decoder during the pause.
++    if (rate > 0 && !playing_ && LostDecoder()) {
++      LOG(WARNING)
++          << "cn-ndl: another video took the decoder, restarting this one";
++      Restart();
++      return;
++    }
+     playing_ = rate > 0;
++    clock_.SetPlaying(playing_);
++    if (playing_ && !wall_runs_) {  // The first play of this stream
++      wall_runs_ = true;
++      if (held_) {
++        held_ = false;
++        open_wall_ =
++            base::TimeTicks::Now();  // LG's timeline stood still until now
++        SendPlay(1);
++      }
++    }
++    if (playing_) {
++      EndPausedAudio();
++    }
+     audio_anchored_ =
+         false;  // resumes at a new place on LG's timeline (AudioPtsMs)
++    if (started_) {
++      SendState(kState);
++    }
+   }
+ 
+   void SetVolume(float volume) override {
+@@ -819,7 +887,17 @@ class CnNdlRenderer : public media::Renderer {
+                             true);
+   }
+ 
++  // The wanted place is start_pts_ on LG's timeline, so the frames from the key
++  // frame up to it keep their own times: with time 0 for all, a TV's decoder
++  // shows them one after the other at normal speed. The launcher gives
++  // start_pts_ to LG's player, which decodes them without showing them. Until
++  // the first play the timeline stands still, or late frames of a paused seek
++  // would count as being after the wanted place.
+   int64_t PtsMs(base::TimeDelta ts) {
++    base::TimeDelta p = start_pts_ + clock_.Until(ts);
++    if (wall_runs_) {
++      p += base::TimeTicks::Now() - open_wall_;
++    }
+     return std::max<int64_t>(0, p.InMilliseconds());
+   }
+ 
+@@ -933,6 +1011,28 @@ class CnNdlRenderer : public media::Renderer {
+     Send(kHdr, &h, sizeof(h), nullptr, 0);
+   }
+ 
++  void SendOpen(base::TimeDelta start = base::TimeDelta()) {
++    if (asking_) {
++      return;  // Opened with the current settings later
++    }
++    // This stream asks for the decoder again, an earlier loss no longer
++    // matters.
++    PollLauncher();
++    lost_ = false;
++    free_since_ = base::TimeTicks();
++    start_pts_ = start;
++    sent_pts_.clear();
++    stream_has_audio_ = paused_audio_muted_ = false;
++    if (!playing_ && hold_) {
++      held_ = true;
++      wall_runs_ = false;
++      SendPlay(0);
++    } else {
++      held_ = false;
++      if (playing_) {
++        wall_runs_ = true;
++      }
++    }
+     if (const int profile = DoviProfile(vcfg_)) {
+       Dovi d{};
+       Token(d.token);
+@@ -954,18 +1054,64 @@ class CnNdlRenderer : public media::Renderer {
+     o.audio_rate =
+         audio_ && !drop_audio_ ? audio_config_.samples_per_second() : 0;
+     o.audio_channels = 2;
++    o.start_ms = static_cast<int32_t>(start_pts_.InMilliseconds());
+     Send(kOpen, &o, sizeof(o), nullptr, 0);
+     // The pipeline set the volume before StartPlayingFrom(); a muted page stays
+     // muted.
+     if (es_audio_) {
+       SendVolume();
+     }
++    SendState(kState);
++  }
++  void SendState(uint32_t type) {
++    State s{};
++    Token(s.token);
++    s.playing = playing_;
++    s.played = played_;
++    Send(type, &s, sizeof(s), nullptr, 0);
++  }
++
++  // The TV has one video decoder. A paused video asks for it first and is
++  // refused while another one plays, or if another one has been watched and
++  // this one hasn't. It then loads without a picture and takes the decoder when
++  // it is started.
++  void AskOrOpen(base::TimeDelta start) {
++    if (playing_) {
++      SendOpen(start);
++      return;
++    }
++    if (start_ts_.is_positive()) {
++      played_ = true;  // the user or the page has jumped in it
++    }
++    asking_ = true;
++    granted_ = refused_ = false;
++    ask_start_ = start;
++    SendState(kAsk);
++  }
++  void OpenNow() {
++    asking_ = false;
++    open_wall_ = base::TimeTicks::Now();
++    SendOpen(ask_start_);
++  }
++  // Another stream for the same playback: LG's timeline starts again.
++  void Reopen() {
++    audio_anchored_ = false;
++    open_wall_ = base::TimeTicks::Now();
++    SendOpen();
++  }
++  void SendPlay(int on) {
++    Play p{};
++    Token(p.token);
++    p.on = on;
++    Send(kPlay, &p, sizeof(p), nullptr, 0);
++  }
+   void SendVolume() {
+     if (drop_audio_) {
+       return;
+     }
+     uint64_t t[2];
+     Token(t);
++    const float v = paused_audio_muted_ ? 0.f : volume_;
+     Send(kVolume, t, sizeof(t), &v, sizeof(v));
+   }
+   void SendClose() {
+@@ -1231,6 +1377,7 @@ class CnNdlRenderer : public media::Renderer {
+     }
+     const int64_t pts = AudioPtsMs(ts, line);
+     Send(kAudio, &pts, sizeof(pts), pcm_.data(), pcm_.size() * sizeof(int16_t));
++    stream_has_audio_ = true;
+   }
+ 
+   // Audio timestamps on one continuous line. PtsMs() goes through the wall
+@@ -1285,6 +1432,7 @@ class CnNdlRenderer : public media::Renderer {
+     } else {
+       Send(kAudio, &pts, sizeof(pts), p, n);
+     }
++    stream_has_audio_ = true;
+     last_audio_end_ = b.timestamp() + b.duration();
+   }
+ 
+@@ -1294,6 +1442,10 @@ class CnNdlRenderer : public media::Renderer {
+     Send(kVideo, &pts, sizeof(pts), p, b.size());
+     last_video_ts_ = std::max(last_video_ts_, b.timestamp());
+     sent_first_video_ = true;
++    sent_pts_.push_back(b.timestamp());
++    if (sent_pts_.size() > 64) {
++      sent_pts_.pop_front();
++    }
+     stats_.video_frames_decoded = 1;
+     stats_.video_bytes_decoded = b.size();
+     client_->OnStatisticsUpdate(stats_);
+@@ -1305,21 +1457,60 @@ class CnNdlRenderer : public media::Renderer {
+       ticking_ = false;
+       return;
+     }
++    PollLauncher();
++    // This video plays without a picture since another one took the TV's only
++    // decoder. That one has stopped, so this one gets the decoder back, as
++    // after a pause (SetPlaybackRate).
++    if (lost_ && playing_ && !free_since_.is_null() &&
++        base::TimeTicks::Now() - free_since_ > base::Milliseconds(400)) {
++      LOG(WARNING)
++          << "cn-ndl: the other video has stopped, restarting this one";
++      ticking_ = false;
++      Restart();
++      return;
++    }
++    if (!started_) {
++      ticking_ = false;
++      return;
++    }
++    if (asking_ && granted_) {
++      OpenNow();
++    }
+     Pump();
+     task_runner_->PostDelayedTask(
+         FROM_HERE, base::BindOnce(&CnNdlRenderer::Tick, weak_.GetWeakPtr()),
+         base::Milliseconds(10));
+   }
+ 
++  // The launcher's messages. NOHW: LG's player could not open this stream, so
++  // it goes on in software. LOST: see LostDecoder().
++  void PollLauncher() {
++    if (fd_ < 0) {
++      return;
++    }
+     uint32_t hdr[2];
+     while (recv(fd_, hdr, sizeof(hdr), MSG_DONTWAIT) ==
+            static_cast<ssize_t>(sizeof(hdr))) {
++      if (hdr[0] == kLost && hdr[1] == 0) {
++        lost_ = true;
++      }
++      if (hdr[0] == kAsk && hdr[1] == 0) {
++        granted_ = true;
++      }
++      if (hdr[0] == kBusy && hdr[1] == 0) {
++        refused_ = true;
++        free_since_ = base::TimeTicks();
++      }
++      if (hdr[0] == kFree && hdr[1] == 0) {
++        free_since_ = base::TimeTicks::Now();
++      }
+       if (hdr[0] != kNohw || hdr[1] != 0) {
+         continue;
+       }
+       if (OldNdlApi()) {
+         g_cn_hw_failed = true;
+       } else {
++        g_refused_at[NdlCodec(vcfg_.codec())] = base::TimeTicks::Now();
+       }
+       if (fallback_mode_ || nohw_reported_) {
+         continue;
+@@ -1328,6 +1519,84 @@ class CnNdlRenderer : public media::Renderer {
+       LOG(WARNING) << "cn-ndl: LG's player could not open this stream";
+       Restart();
+     }
++  }
++
++  // A paused video needs more than one frame: LG's player shows nothing before
++  // it has a few. While paused, every frame up to the current time goes out
++  // (the decoder needs them to build the wanted one) and paused_ahead_ frames
++  // after it, for the decoder's reorder delay. After a pause during playback
++  // that many are there already.
++  bool PausedVideoDue(base::TimeDelta pts, base::TimeDelta now) const {
++    if (pts <= now) {
++      return true;
++    }
++    return std::count_if(sent_pts_.begin(), sent_pts_.end(),
++                         [now](base::TimeDelta t) { return t > now; }) <
++           (held_ ? held_ahead_ : paused_ahead_);
++  }
++  // LG's player also waits for the first sound of a stream that has some. While
++  // paused that must not be heard: PCM gets silence; compressed audio goes out
++  // with the player's volume at 0 and stays queued, to be sent again on play.
++  void SendPausedAudio(base::TimeDelta now) {
++    if (playing_ || !audio_ || held_) {
++      return;
++    }
++    // After a seek the sound starts at the key frame too. Playing uses it up;
++    // while paused it would fill the queue, and the wanted place would never be
++    // read.
++    while (audio_queue_.size() > 1 && audio_queue_[1]->timestamp() <= now) {
++      audio_queue_.pop_front();
++    }
++    while (es_queue_.size() > 1 && es_queue_[1]->timestamp() <= now) {
++      es_queue_.pop_front();
++    }
++    if (stream_has_audio_ || !paused_audio_ || drop_audio_ ||
++        !sent_first_video_) {
++      return;
++    }
++    const base::TimeDelta len = lead_;
++    if (es_audio_) {
++      if (es_queue_.empty() ||
++          (!audio_eos_ && es_queue_.back()->timestamp() < now + len)) {
++        return;
++      }
++      paused_audio_muted_ = true;
++      SendVolume();
++      const base::TimeDelta end = last_audio_end_;
++      for (const auto& b : es_queue_) {
++        if (b->timestamp() > now + len) {
++          break;
++        }
++        SendEsAudio(*b);
++      }
++      last_audio_end_ = end;
++    } else {
++      const int64_t pts = PtsMs(now);
++      pcm_.assign(2 * static_cast<size_t>(audio_config_.samples_per_second() *
++                                          len.InSecondsF()),
++                  0);
++      Send(kAudio, &pts, sizeof(pts), pcm_.data(),
++           pcm_.size() * sizeof(int16_t));
++    }
++    audio_anchored_ = false;
++    stream_has_audio_ = true;
++  }
++  void EndPausedAudio() {
++    if (!paused_audio_muted_) {
++      return;
++    }
++    paused_audio_muted_ = false;
++    if (started_) {
++      SendVolume();
++    }
++  }
++
++  // Whether the launcher has given the decoder to another video since this
++  // one's kOpen.
++  bool LostDecoder() {
++    PollLauncher();
++    return started_ && lost_;
++  }
+ 
+   void Pump() {
+     if (!started_ || fallback_mode_) {
+@@ -1339,14 +1608,48 @@ class CnNdlRenderer : public media::Renderer {
+         now >= last_audio_end_ - lead_ && !ChangeAudioFormat()) {
+       return;
+     }
++    // Nothing goes out yet; a refused video still loads for the page.
++    if (asking_) {
++      RequestVideo();
++      RequestAudio();
++      if (refused_ && !have_enough_ && (pending_video_ || video_eos_) &&
++          (!audio_ || !audio_queue_.empty() || !es_queue_.empty() ||
++           audio_eos_)) {
++        have_enough_ = true;
++        client_->OnBufferingStateChange(media::BUFFERING_HAVE_ENOUGH,
++                                        media::BUFFERING_CHANGE_REASON_UNKNOWN);
++      }
++      return;
++    }
++    if (!pending_video_ && !video_eos_ && clock_.Waits()) {
++      Starve();
++    }
++    // The first audio read may change the format, which opens a new stream: the
++    // key frame has to wait for that one.
++    if (pending_video_ && audio_answered_) {
+       const base::TimeDelta pts = pending_video_->timestamp();
++      const base::TimeDelta due = VideoDue(pts);
++      if (playing_ ? clock_.Until(due) <= lead_ : PausedVideoDue(pts, now)) {
++        SendVideo(*pending_video_);
++        pending_video_.reset();
++        VideoSent(pts);
++      }
++    }
++    SendPausedAudio(now);
++    // a held stream gets its sound as if it played: LG's player is muted and
++    // paused, and plays it from there
++    const auto audio_due = [this](base::TimeDelta ts) {
++      return (playing_ || held_) && clock_.Until(ts) <= audio_lead_;
++    };
+     while (!audio_queue_.empty() &&
+            audio_due(audio_queue_.front()->timestamp())) {
+       SendAudio(std::move(audio_queue_.front()));
+       audio_queue_.pop_front();
+     }
++    while (!es_queue_.empty() && audio_due(es_queue_.front()->timestamp())) {
+       SendEsAudio(*es_queue_.front());
+       es_queue_.pop_front();
++    }
+     RequestVideo();
+     RequestAudio();
+     if (!have_enough_ && !Starved() &&
+@@ -1467,6 +1770,15 @@ class CnNdlRenderer : public media::Renderer {
+   const base::TimeDelta lead_;
+   const base::TimeDelta audio_lead_;
+ 
++  const int paused_ahead_ = EnvInt("CN_NDL_PAUSED_AHEAD", 12);
++  const bool hold_ = EnvInt("CN_NDL_HOLD", 0) != 0;
++  const int held_ahead_ = std::min(EnvInt("CN_NDL_HELD_AHEAD", 30), 60);
++  bool held_ =
++      false;  // this stream was opened paused and has not been played yet
++  const bool paused_audio_ = EnvInt("CN_NDL_PAUSED_AUDIO", 1) != 0;
++  bool stream_has_audio_ = false, paused_audio_muted_ = false;
++  std::deque<base::TimeDelta>
++      sent_pts_;  // the last 64 frames sent to this stream
+   media::VideoDecoderConfig vcfg_;
+   gfx::Size natural_size_;
+   media::PipelineStatistics stats_;
+@@ -1485,6 +1797,11 @@ class CnNdlRenderer : public media::Renderer {
+   base::TimeTicks starved_at_;
+   bool ticking_ = false;
+   bool nohw_reported_ = false;
++  bool lost_ = false;
++  base::TimeTicks free_since_;
++  // AskOrOpen
++  bool asking_ = false, granted_ = false, refused_ = false, played_ = false;
++  base::TimeDelta ask_start_;
+   float volume_ = 1.f;
+   raw_ptr<media::CdmContext> cdm_ = nullptr;
+   std::optional<base::TimeDelta> latency_hint_;
+@@ -1504,6 +1821,8 @@ class CnNdlRenderer : public media::Renderer {
+   base::TimeDelta audio_anchor_line_;
+   std::deque<scoped_refptr<media::DecoderBuffer>> es_queue_;
+   std::vector<uint8_t> es_frame_;
++  base::TimeDelta start_pts_;
++  bool wall_runs_ = false;
+   MediaClock clock_;
+   base::TimeDelta start_ts_, last_video_ts_, last_audio_end_;
+   base::TimeTicks open_wall_;
+diff --git a/src/third_party/blink/renderer/platform/media/web_media_player_impl.cc b/src/third_party/blink/renderer/platform/media/web_media_player_impl.cc
+--- a/src/third_party/blink/renderer/platform/media/web_media_player_impl.cc
++++ b/src/third_party/blink/renderer/platform/media/web_media_player_impl.cc
+@@ -2084,6 +2084,14 @@ void WebMediaPlayerImpl::OnError(media::PipelineStatus status) {
+                     media_time_on_last_hardware_context_reset_.value());
+     has_reported_hardware_context_reset_recovery_umas_ = true;
+   }
++#else
++  // chromium-native (patch 0099): the TV's decoder went to another video while
++  // this one was paused (CnNdlRenderer). Not an error: restart at this
++  // position.
++  if (status == media::PIPELINE_ERROR_HARDWARE_CONTEXT_RESET) {
++    ScheduleRestart();
++    return;
++  }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+   MaybeSetContainerNameForMetrics();

@@ -1,0 +1,161 @@
+# why: Dolby Vision video didn't play as such, and files or streams announced only as Dolby Vision (dvh1, dvhe) were
+# refused even where their HDR10 or HLG base layer would play. LG's decoder does the work, as for HEVC (0055):
+# - enable_platform_dolby_vision on for webOS: codec strings, MP4 sample entries and FFmpeg's configuration record;
+# - supported_types.cc: with CN_TV_DOVI=1 (run.sh: the TV supports Dolby Vision, and "Dolby Vision" is on in TV Tools)
+#   profiles 5 and 8 count as supported. Without it, an HDR TV (CN_TV_HDR=1) takes profile 8, whose base layer is
+#   ordinary HDR10, HLG or SDR, and refuses profile 5, whose colours would be wrong. Never 7, 9, 10 and 20;
+# - the NDL renderer sends the profile to the launcher (message 13, before OPEN), which adds "DolbyHdrInfo" to LG's
+#   load message (package/launcher/cnrun.c). A change between Dolby Vision and plain HEVC inside a stream loads again.
+# Experimental and off by default: not yet tested on a TV with Dolby Vision. Clear (unencrypted) video only, no Widevine.
+# Facts only (key names and values): Kodi's webOS player (xbmc MediaPipelineWebOS.cpp).
+diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/renderer/media/cn_ndl_renderer.cc
+--- a/src/content/renderer/media/cn_ndl_renderer.cc
++++ b/src/content/renderer/media/cn_ndl_renderer.cc
+@@ -92,6 +92,15 @@ struct Hdr {
+   int32_t transfer, primaries, matrix, full_range, has_mdcv, has_clli;
+   float rx, ry, gx, gy, bx, by, wx, wy, max_lum, min_lum, max_cll, max_fall;
+ };
++// kDovi, before kOpen, for Dolby Vision video on a TV that supports it
++// (CN_TV_DOVI=1): the profile (5 or 8, one HEVC layer). The launcher names it
++// in the load message, so LG's player uses the Dolby Vision metadata in the
++// stream (RPU NAL units, which the demuxers leave in place).
++enum : uint32_t { kDovi = 13 };
++struct Dovi {
++  uint64_t token[2];
++  int32_t profile;
++};
+ struct Src {
+   uint64_t token[2];
+   int32_t w, h;
+@@ -103,6 +112,8 @@ int NdlCodec(media::VideoCodec c) {
+       return 1;
+     case media::VideoCodec::kHEVC:
+       return 2;
++    case media::VideoCodec::kDolbyVision:
++      return 2;  // profiles 5 and 8 (supported_types.cc): HEVC (patch 0087)
+     case media::VideoCodec::kVP9:
+       return 3;
+     case media::VideoCodec::kAV1:
+@@ -111,6 +122,22 @@ int NdlCodec(media::VideoCodec c) {
+       return 0;
+   }
+ }
++// The Dolby Vision profile to play as such, 0 for other video and on TVs
++// without Dolby Vision (or with it switched off in TV Tools), where profile 8
++// plays as its HDR10, HLG or SDR base layer (patch 0087).
++int DoviProfile(const media::VideoDecoderConfig& c) {
++  const char* s = getenv("CN_TV_DOVI");
++  if (!s || s[0] != '1' || c.codec() != media::VideoCodec::kDolbyVision) {
++    return 0;
++  }
++  if (c.profile() == media::DOLBYVISION_PROFILE5) {
++    return 5;
++  }
++  if (c.profile() == media::DOLBYVISION_PROFILE8) {
++    return 8;
++  }
++  return 0;
++}
+ bool NdlRate(int hz) {
+   return hz == 48000 || hz == 44100 || hz == 32000 || hz == 24000 ||
+          hz == 16000 || hz == 12000 || hz == 8000 || hz == 22050;
+@@ -863,7 +890,11 @@ class CnNdlRenderer : public media::Renderer {
+   // HDR video's colour description for the launcher (see kHdr). SDR sends
+   // nothing.
+   void SendHdr() {
++    // Dolby Vision profile 5 has no HDR10 or HLG picture to describe; its
++    // colours come with the stream (patch 0087).
++    if (DoviProfile(vcfg_) == 5) {
+       return;
++    }
+     if (!IsHdr(vcfg_)) {
+       return;
+     }
+@@ -902,6 +933,13 @@ class CnNdlRenderer : public media::Renderer {
+     Send(kHdr, &h, sizeof(h), nullptr, 0);
+   }
+ 
++    if (const int profile = DoviProfile(vcfg_)) {
++      Dovi d{};
++      Token(d.token);
++      d.profile = profile;
++      LOG(ERROR) << "cn-ndl: Dolby Vision video, profile " << profile;
++      Send(kDovi, &d, sizeof(d), nullptr, 0);
++    }
+     SendHdr();
+     if (es_audio_ && !drop_audio_) {
+       SendAudioCfg();
+@@ -973,8 +1011,11 @@ class CnNdlRenderer : public media::Renderer {
+         break;
+       case media::DemuxerStream::kConfigChanged: {
+         auto c = video_->video_decoder_config();
++        // LG's player is loaded for one codec and for Dolby Vision or not, and
++        // it doesn't leave HDR by itself.
+         const bool same_stream =
+             NdlCodec(c.codec()) == NdlCodec(vcfg_.codec()) &&
++            DoviProfile(c) == DoviProfile(vcfg_) && (IsHdr(c) || !IsHdr(vcfg_));
+         if (!same_stream) {
+           vcfg_ = c;
+           natural_size_ = c.natural_size();
+diff --git a/src/media/base/supported_types.cc b/src/media/base/supported_types.cc
+--- a/src/media/base/supported_types.cc
++++ b/src/media/base/supported_types.cc
+@@ -364,7 +364,33 @@ bool IsDecoderAACSupported(const AudioType& type) {
+ }
+ 
+ bool IsDecoderDolbyVisionProfileSupported(const VideoType& type) {
+-#if BUILDFLAG(ENABLE_PLATFORM_HEVC) &&                      \
++#if BUILDFLAG(ENABLE_PLATFORM_DOLBY_VISION) && defined(OS_WEBOS)
++  // chromium-native (patch 0087): only LG's decoder plays Dolby Vision, through
++  // the NDL renderer (patch 0023), like HEVC above. run.sh sets CN_TV_DOVI=1
++  // when the TV itself supports Dolby Vision and TV Tools' switch is on.
++  if (const char* sock = getenv("CN_MEDIA_SOCK"); !sock || !*sock) {
++    return false;
++  }
++  if (const char* api = getenv("CN_NDL_API"); api && !strcmp(api, "old")) {
++    return false;
++  }
++  const char* dovi = getenv("CN_TV_DOVI");
++  const bool tv_dovi = dovi && dovi[0] == '1';
++  const char* hdr = getenv("CN_TV_HDR");
++  const bool tv_hdr = hdr && hdr[0] == '1';
++  switch (type.profile) {
++    case DOLBYVISION_PROFILE5:
++      // Its picture (IPT colours) is wrong on anything but Dolby Vision.
++      return tv_dovi;
++    case DOLBYVISION_PROFILE8:
++      // One HEVC layer that plays as ordinary HDR10, HLG or SDR as well: an HDR
++      // TV without Dolby Vision shows that.
++      return tv_dovi || tv_hdr;
++    default:
++      // 7 (two layers), 9 (H.264), 10 and 20: not passed on.
++      return false;
++  }
++#elif BUILDFLAG(ENABLE_PLATFORM_HEVC) &&                    \
+     BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT) && \
+     BUILDFLAG(ENABLE_PLATFORM_DOLBY_VISION)
+   return GetSupplementalDecoderVideoProfileCache()->IsProfileSupported(
+diff --git a/src/media/media_options.gni b/src/media/media_options.gni
+--- a/src/media/media_options.gni
++++ b/src/media/media_options.gni
+@@ -8,6 +8,7 @@ import("//build/config/chromeos/args.gni")
+ import("//build/config/features.gni")
+ import("//build/config/ui.gni")
+ import("//media/gpu/args.gni")
++import("//neva/neva.gni")
+ import("//testing/libfuzzer/fuzzer_test.gni")
+ import("//third_party/libaom/options.gni")
+ 
+@@ -93,9 +94,10 @@ declare_args() {
+   # profiles use HEVC, `enable_platform_hevc` is required to enable this.
+   #
+   # TODO(crbug.com/1336055): Revisit the default value for this setting as it
+-  # applies to video-capable devices.
++  # applies to video-capable devices. chromium-native (patch 0087): webOS too,
++  # for LG's decoder (supported_types.cc decides at run time).
+   enable_platform_dolby_vision =
+-      proprietary_codecs && (is_cast_media_device || is_win)
++      proprietary_codecs && (is_cast_media_device || is_win || is_webos)
+ 
+   # Enable platform support of encrypted Dolby Vision. The actual support
+   # depends on platform capability and is controlled by the run time feature
