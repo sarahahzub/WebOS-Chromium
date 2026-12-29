@@ -1,50 +1,216 @@
-# why: Hardware video on webOS 4 (NDL API 1, CN_NDL_API=old). The old decoder takes only H.264, so the renderer keeps
-# other codecs in software, and no video window is exported, since the old API does not use one.
+# why: Hardware video on webOS 4 (NDL API 1, CN_NDL_API=old).
+# - The old decoder takes only H.264, other codecs stay in software. No video window is exported, the old API doesn't use
+#   one.
+# - It shows frames as they arrive, and H.264 B-frames arrive in decode order. They are sent at an even pace in that order
+#   (frame k at base + k x frame duration, kept within pts - 6 frames .. pts).
+# - When an old-API call fails, the launcher sends NOHW. The renderer that is playing reports a decode error, so the page's
+#   player can reload, and later renderers use Chromium's software renderer.
+diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/renderer/media/cn_ndl_renderer.cc
 --- a/src/content/renderer/media/cn_ndl_renderer.cc
 +++ b/src/content/renderer/media/cn_ndl_renderer.cc
-@@ -69,6 +69,11 @@
+@@ -23,6 +23,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cerrno>
+ #include <cmath>
+ #include <cstdlib>
+@@ -92,6 +93,17 @@ int EnvInt(const char* name, int def) {
    const char* v = getenv(name);
    return v && *v ? atoi(v) : def;
  }
-+// webOS 4 (NDL API 1, launcher sets CN_NDL_API=old): H.264 only, so other codecs stay in software (patch 0039).
++// webOS 4 (NDL API 1, launcher sets CN_NDL_API=old): H.264 only, so other
++// codecs stay in software (patch 0039).
 +bool OldNdlApi() {
 +  const char* s = getenv("CN_NDL_API");
 +  return s && !strcmp(s, "old");
 +}
- 
- class CnNdlRenderer : public media::Renderer {
-  public:
-@@ -219,6 +224,7 @@
-     if (!video_) return false;  // audio only: software is cheap
-     const auto vc = video_->video_decoder_config();
-     if (!NdlCodec(vc.codec()) || vc.is_encrypted()) return false;
-+    if (OldNdlApi() && vc.codec() != media::VideoCodec::kH264) return false;  // chromium-native (patch 0039)
++// The launcher sends NOHW (type 9, zero length) when LG's player could not open
++// a stream. On webOS 3 and 4 hardware video then stays off: g_cn_hw_failed is
++// set, and renderers created after that use Chromium's software renderer.
++constexpr uint32_t kNohw = 9;
++std::atomic<bool> g_cn_hw_failed{false};
+ // webOS 5 and newer: when LG's player last refused a stream, by NdlCodec().
+ // Used on the media thread only.
+ constinit std::array<base::TimeTicks, 5> g_refused_at;
+@@ -419,6 +431,21 @@ class CnNdlRenderer : public media::Renderer {
+     if (!codec || vc.is_encrypted() || !SuitableProfile(vc.profile())) {
+       return false;
+     }
++    if (OldNdlApi() && vc.codec() != media::VideoCodec::kH264) {
++      return false;
++    }
++    // The TV's video plane can't turn the picture (videos from a phone held
++    // upright). HEVC has no other decoder.
++    if (vc.video_transformation() != media::kNoTransformation && codec != 2) {
++      return false;
++    }
++    // The page's player starts again right after LG's player has refused its
++    // stream: this time in software.
++    const base::TimeTicks refused = g_refused_at[codec];
++    if (!refused.is_null() &&
++        base::TimeTicks::Now() - refused < base::Seconds(10)) {
++      return false;
++    }
      if (audio_) {
        const auto ac = audio_->audio_decoder_config();
-       if (ac.is_encrypted() || !NdlRate(ac.samples_per_second())) return false;
+       if (ac.is_encrypted() || !NdlRate(ac.samples_per_second())) {
+@@ -828,6 +855,24 @@ class CnNdlRenderer : public media::Renderer {
+         base::Milliseconds(10));
+   }
+ 
++    uint32_t hdr[2];
++    while (recv(fd_, hdr, sizeof(hdr), MSG_DONTWAIT) ==
++           static_cast<ssize_t>(sizeof(hdr))) {
++      if (hdr[0] != kNohw || hdr[1] != 0) {
++        continue;
++      }
++      if (OldNdlApi()) {
++        g_cn_hw_failed = true;
++      } else {
++      }
++      if (fallback_mode_ || nohw_reported_) {
++        continue;
++      }
++      nohw_reported_ = true;
++      LOG(WARNING) << "cn-ndl: LG's player could not open this stream";
++      Restart();
++    }
++
+   void Pump() {
+     if (!started_ || fallback_mode_) {
+       return;
+@@ -838,6 +883,7 @@ class CnNdlRenderer : public media::Renderer {
+         now >= last_audio_end_ - lead_ && !ChangeAudioFormat()) {
+       return;
+     }
++      const base::TimeDelta pts = pending_video_->timestamp();
+     while (!audio_queue_.empty() &&
+            audio_due(audio_queue_.front()->timestamp())) {
+       SendAudio(std::move(audio_queue_.front()));
+@@ -854,6 +900,92 @@ class CnNdlRenderer : public media::Renderer {
+     }
+   }
+ 
++  // The demuxer has run dry during playback: the page shows that it is loading,
++  // until data has come without a break for half a second.
++  void Starve() {
++    if (!have_enough_ && starved_at_.is_null()) {
++      return;  // not loaded yet
++    }
++    starved_at_ = base::TimeTicks::Now();
++    if (!have_enough_) {
++      return;
++    }
++    have_enough_ = false;
++    client_->OnBufferingStateChange(media::BUFFERING_HAVE_NOTHING,
++                                    media::DEMUXER_UNDERFLOW);
++  }
++  bool Starved() const {
++    return !starved_at_.is_null() &&
++           base::TimeTicks::Now() - starved_at_ < base::Milliseconds(500);
++  }
++
++  // Decode-order pacing for NDL API 1 (webOS 4). The old decoder ignores
++  // timestamps and shows a frame as soon as it can. With B-frames the frames
++  // arrive in decode order (I P B B ...), so gating each one on its display
++  // time would send them in bursts. Frame k of a run is due at base + k * frame
++  // duration, kept between pts - 6 frames and pts; base starts 2 frames before
++  // the first pts to cover the decoder's reorder delay. The frame duration is
++  // the smallest step between the last 16 timestamps. NDL API 2 (webOS 5+)
++  // schedules by timestamp and keeps the display-time gate.
++  base::TimeDelta FrameDuration() const {
++    std::vector<base::TimeDelta> v(pace_history_.begin(), pace_history_.end());
++    std::sort(v.begin(), v.end());
++    base::TimeDelta d = base::TimeDelta::Max();
++    for (size_t i = 1; i < v.size(); ++i) {
++      const base::TimeDelta step = v[i] - v[i - 1];
++      if (step >= base::Milliseconds(4) && step < d) {
++        d = step;
++      }
++    }
++    if (d == base::TimeDelta::Max()) {
++      d = base::Milliseconds(33);
++    }
++    return std::clamp(d, base::Milliseconds(8), base::Milliseconds(100));
++  }
++  base::TimeDelta VideoDue(base::TimeDelta pts) {
++    if (!OldNdlApi()) {
++      return pts;
++    }
++    if (!sent_first_video_) {  // new stream or after a seek: start a new run
++      pace_index_ = 0;
++      pace_history_.clear();
++    }
++    const base::TimeDelta dur = FrameDuration();
++    if (pace_index_ == 0) {
++      pace_base_ = pts - 2 * dur;
++    }
++    base::TimeDelta due = pace_base_ + pace_index_ * dur;
++    const base::TimeDelta lo = pts - 6 * dur, hi = pts;
++    if (due < lo || due > hi) {
++      due = std::clamp(due, lo, hi);
++      pace_base_ =
++          due -
++          pace_index_ *
++              dur;  // re-anchor: frame rate changed or the estimate was off
++    }
++    return due;
++  }
++  void VideoSent(base::TimeDelta pts) {
++    if (!OldNdlApi()) {
++      return;
++    }
++    if (pace_index_ == 1) {
++      LOG(ERROR) << "cn-ndl: NDL API 1 decode-order pacing";
++    }
++    ++pace_index_;
++    pace_history_.push_back(pts);
++    if (pace_history_.size() > 16) {
++      pace_history_.pop_front();
++    }
++    if (pace_index_ == 48) {
++      LOG(ERROR) << "cn-ndl: frame duration "
++                 << FrameDuration().InMillisecondsF() << " ms";
++    }
++  }
++  int64_t pace_index_ = 0;
++  base::TimeDelta pace_base_;
++  std::deque<base::TimeDelta> pace_history_;
++
+   std::unique_ptr<media::Renderer> fallback_;
+   scoped_refptr<base::SequencedTaskRunner> task_runner_;
+   raw_ptr<media::VideoRendererSink> sink_;
+@@ -884,6 +1016,7 @@ class CnNdlRenderer : public media::Renderer {
+       false;  // the first audio read since the start has given sound or the end
+   base::TimeTicks starved_at_;
+   bool ticking_ = false;
++  bool nohw_reported_ = false;
+   float volume_ = 1.f;
+   MediaClock clock_;
+   base::TimeDelta start_ts_, last_video_ts_, last_audio_end_;
+@@ -921,6 +1054,9 @@ std::unique_ptr<media::Renderer> CnNdlRendererFactory::CreateRenderer(
+       media_task_runner, worker_task_runner, audio_renderer_sink,
+       video_renderer_sink, std::move(request_overlay_info_cb),
+       target_color_space);
++  if (g_cn_hw_failed.load()) {
++    return fallback;
++  }
+   return std::make_unique<CnNdlRenderer>(std::move(fallback), media_task_runner,
+                                          video_renderer_sink, media_log_,
+                                          pcm_only_);
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos_impl.cc b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos_impl.cc
 --- a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos_impl.cc
 +++ b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos_impl.cc
-@@ -82,6 +82,12 @@
-   return ok;
- }
- 
-+// NDL API 1 (webOS 4, launcher CN_NDL_API=old) has no wl_webos_foreign: no exported window is made (patch 0039).
-+bool CnOldNdlApi() {
-+  const char* s = getenv("CN_NDL_API");
-+  return s && !strcmp(s, "old");
-+}
-+
- void CnAssigned(void* data, wl_webos_exported* exported, const char* window_id, uint32_t exported_type) {
-   g_cn->window_id = window_id ? window_id : "";
-   LOG(WARNING) << "cn-ndl: video window id " << g_cn->window_id;
-@@ -320,8 +326,8 @@
+@@ -534,6 +534,10 @@ bool WaylandExtensionsWebosImpl::Bind(wl_registry* registry,
      input_manager_ = std::make_unique<WebosInputManagerWrapper>(
          input_manager.release(), connection_);
    }
--  // chromium-native (patch 0023): hardware video export (see CnVideoExport above).
--  if (!g_cn && CnHwVideo() && &wl_webos_foreign_interface != nullptr &&
-+  // chromium-native (patch 0023): hardware video export (see CnVideoExport above). Not on NDL API 1 (patch 0039).
-+  if (!g_cn && CnHwVideo() && !CnOldNdlApi() && &wl_webos_foreign_interface != nullptr &&
++  // chromium-native (patch 0023): hardware video export (see CnVideoExport
++  // above). Not on NDL API 1 (patch 0039).
++  if (!g_cn && CnHwVideo() && !CnOldNdlApi() &&
++      &wl_webos_foreign_interface != nullptr &&
        strcmp(interface, "wl_webos_foreign") == 0) {
      g_cn = new CnVideoExport();
      g_cn->connection = connection_;

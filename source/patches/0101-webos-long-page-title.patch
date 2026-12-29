@@ -1,0 +1,31 @@
+# 0101 webOS: a page with a very long title no longer closes the browser.
+# why: a Wayland message holds at most 4096 bytes, and the title goes to the TV in one. A page can set a longer one
+# (Chromium allows 4096 characters, up to 12 KB as UTF-8), and a page without a title uses its address. The TV's
+# compositor then drops the connection ("Fatal Wayland communication error") and the whole browser closes. Only the text sent to the TV is cut (1024 bytes); the page and the tab keep theirs.
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_shell_surface_wrapper.cc b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_shell_surface_wrapper.cc
+--- a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_shell_surface_wrapper.cc
++++ b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_shell_surface_wrapper.cc
+@@ -19,6 +19,7 @@
+ #include "base/logging.h"
+ #include "base/notimplemented.h"
+ #include "base/notreached.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos.h"
+ #include "ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h"
+@@ -97,8 +98,13 @@ void WaylandShellSurfaceWrapper::SurfaceResize(WaylandConnection* connection,
+ }
+ 
+ void WaylandShellSurfaceWrapper::SetTitle(const std::u16string& title) {
+-  wl_shell_surface_set_title(shell_surface_.get(),
+-                             base::UTF16ToUTF8(title).c_str());
++  // chromium-native (patch 0101): a Wayland message holds at most 4096 bytes. A
++  // page can set a longer title, and one without a title uses its address: the
++  // TV's compositor then drops the connection and the browser closes.
++  constexpr size_t kMaxTitleBytes = 1024;
++  std::string text;
++  base::TruncateUTF8ToByteSize(base::UTF16ToUTF8(title), kMaxTitleBytes, &text);
++  wl_shell_surface_set_title(shell_surface_.get(), text.c_str());
+ }
+ 
+ void WaylandShellSurfaceWrapper::AckConfigure(uint32_t serial) {

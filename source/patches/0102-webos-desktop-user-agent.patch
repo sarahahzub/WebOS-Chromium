@@ -1,0 +1,27 @@
+# why: Neva's Chromium says "Web0S; Linux" in the user agent. The Chrome Web Store then offers "Add to Desktop" instead
+# of "Add to Chrome", so no extension can be installed, and other sites may send TV or reduced pages. The browser says
+# "X11; Linux x86_64". Sites that should get a TV user agent get it from TV Tools.
+diff --git a/src/components/embedder_support/user_agent_utils.cc b/src/components/embedder_support/user_agent_utils.cc
+--- a/src/components/embedder_support/user_agent_utils.cc
++++ b/src/components/embedder_support/user_agent_utils.cc
+@@ -266,7 +266,10 @@ std::string GetUserAgentPlatform() {
+ #elif BUILDFLAG(IS_MAC)
+   return "Macintosh; ";
+ #elif BUILDFLAG(IS_WEBOS)
+-  return "Web0S; ";
++  // chromium-native (patch 0102): with "Web0S; Linux" the Chrome Web Store
++  // offers no install button and sites send their TV pages. TV Tools sets a TV
++  // user agent for the sites that need it.
++  return "X11; ";
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   return "X11; ";  // strange, but that's what Firefox uses
+ #elif BUILDFLAG(IS_ANDROID)
+@@ -308,7 +311,7 @@ std::string GetUnifiedPlatform() {
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "Fuchsia";
+ #elif BUILDFLAG(IS_WEBOS)
+-  return "Web0S; Linux";
++  return "X11; Linux x86_64";  // chromium-native (patch 0102)
+ #elif BUILDFLAG(IS_LINUX)
+   return "X11; Linux x86_64";
+ #elif BUILDFLAG(IS_IOS)

@@ -14,7 +14,7 @@ Rules (webOS 4 name lists in container/webos4/):
 Usage: check-abi.py DIR [SHIP_DIR]
   SHIP_DIR (optional) holds libraries that ship next to DIR at run time (the NSS and NSPR files in <app>/lib). Their
   names count as shipped for DT_NEEDED, and their exports count as providers for strong references. They are not
-  checked here: build-nss.sh checks them.
+  checked here: build-nss-sdk.sh checks them.
 Prints a report; exit 1 if any rule is broken, exit 2 if TV_GLIBC_MAX is not set or SHIP_DIR is not a folder.
 """
 import os
@@ -22,7 +22,7 @@ import re
 import subprocess
 import sys
 
-LLVM = os.environ.get("LLVM", "/work/c151/src/third_party/llvm-build/Release+Asserts/bin")
+LLVM = os.environ.get("LLVM", "/work/c159/src/third_party/llvm-build/Release+Asserts/bin")
 LOADER = os.environ.get("TV_LOADER", "/lib/ld-linux.so.3")
 LISTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webos4")
 # readelf --dyn-syms -W row: Num: Value Size Type Bind Vis Ndx Name

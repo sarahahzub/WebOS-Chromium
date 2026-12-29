@@ -1,0 +1,25 @@
+# why: On Chromium 159, WaylandWindowWebos::SetContentsBounds() passed DIP sizes (GetContentsSize() and
+# display::Screen::GetPrimaryDisplay().bounds()) to SetBoundsInPixels(), which divides by device_scale_factor
+# again. With --force-device-scale-factor=1.5, --start-fullscreen shrank the 1920x1080 window to 1281x720
+# (854x480 DIP). Use SetBoundsInDIP() directly.
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc
+--- a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc
++++ b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc
+@@ -273,7 +273,7 @@ void WaylandWindowWebos::SetWindowProperty(const std::string& name,
+ 
+ void WaylandWindowWebos::SetContentsBounds() {
+   if (HasValidContentsSize()) {
+-    SetBoundsInPixels(gfx::Rect(GetContentsSize()));
++    SetBoundsInDIP(gfx::Rect(GetContentsSize()));
+     return;
+   }
+ 
+@@ -283,7 +283,7 @@ void WaylandWindowWebos::SetContentsBounds() {
+   display::Screen* screen = display::Screen::Get();
+   if (!screen)
+     NOTREACHED() << "Unable to retrieve valid display::Screen";
+-  SetBoundsInPixels(screen->GetPrimaryDisplay().bounds());
++  SetBoundsInDIP(screen->GetPrimaryDisplay().bounds());
+ }
+ 
+ void WaylandWindowWebos::HandleWindowClose(SurfaceGroupWrapper* surface_group) {

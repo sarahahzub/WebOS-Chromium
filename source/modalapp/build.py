@@ -1,15 +1,14 @@
-"""modalapp/build.py: every Modal function of the chromium151-for-webOS build. Run with `modal run modalapp/build.py::<function>`.
+"""modalapp/build.py: every Modal function of the build. Run with `modal run modalapp/build.py::<function>`.
 
 Each function starts a fresh container, runs one script from container/, and commits the Volume. Nothing on the
 container's local disk survives; everything worth keeping is saved as a snapshot on the Volume (snap/: source, sysroots, out dir, ccache).
 
   hello          tiny check that the account works                       (0.25 core)
   tvdata_check   sha256 of the TV files on the Volume                    (2 cores)
-  setup_source   clone chromium151 + toolchains -> snap/src              (8 cores)
+  setup_source   fetch Chromium 159 + toolchains -> snap/src             (8 cores)
   build_sysroot  TV-faithful sysroot -> snap/sysroot                     (4 cores)
   build_sysroot_compat glibc 2.24 sysroot for webOS 4.4 and newer -> snap/sysroot-compat (4 cores)
   build_builtins softfp compiler-rt builtins -> snap/builtins            (8 cores)
-  build_nss      buildroot NSS/NSPR for the TV -> artifacts/<id>/nss.tar.zst (16 cores)
   abi_smoke      softfp test program -> artifacts/abi-smoke/             (4 cores)
   gn_gen         patches + gn gen + webOS protocol audit                 (8 cores)
   build          ninja in time-boxed chunks with checkpoints             (BUILD_CPU cores)
@@ -60,8 +59,6 @@ image = (
         "git", "curl", "ca-certificates", "xz-utils", "zstd", "unzip", "ccache", "squashfs-tools", "file",
         "binutils", "rsync", "patch", "pkg-config", "lsb-release", "python3", "python3-pip", "gperf", "bison",
         "flex", "dpkg-dev", "cmake", "wayland-protocols", "libwayland-bin", "tar", "procps", "time", "gawk",
-        # buildroot host tools (build_nss): its dependency check stops without them (run 20261104T083057Z-build_nss)
-        "wget", "cpio", "bc",
     )
     .run_commands(
         f"curl -fsSL -o /tmp/ninja.zip https://github.com/ninja-build/ninja/releases/download/v{CFG['NINJA_VERSION']}/ninja-linux.zip",
@@ -72,6 +69,7 @@ image = (
     .add_local_file(str(HERE / "args.gn"), "/opt/cn/args.gn", copy=False)
     .add_local_dir(str(HERE / "container"), "/opt/cn/container", copy=False)
     .add_local_dir(str(HERE / "patches"), "/opt/cn/patches", copy=False)
+    .add_local_dir(str(HERE / "orderfile"), "/opt/cn/orderfile", copy=False)
     # webOS Wayland protocol definitions matching the TV's libraries: source of the webOS headers
     .add_local_dir(str(HERE / "tvproto"), "/opt/cn/tvproto", copy=False)
 )
@@ -139,13 +137,6 @@ def build_builtins(build_id: str = ""):
     return _run("build-builtins.sh", build_id=build_id)
 
 
-# ephemeral_disk: Modal rejects requests under 512 GiB (run 20261104T082908Z-build_nss failed at submit, no charge).
-# The real size is in nss-report.txt and the status file.
-@app.function(**COMMON, cpu=64, memory=65536, timeout=6 * 3600, ephemeral_disk=512 * 1024)
-def build_nss(build_id: str = ""):
-    return _run("build-nss.sh", build_id=build_id, commit_every_min=5)
-
-
 @app.function(**COMMON, cpu=4, memory=8192, timeout=3600)
 def abi_smoke(build_id: str = ""):
     return _run("abi-smoke.sh", build_id=build_id)
@@ -156,13 +147,9 @@ def gn_gen(build_id: str = ""):
     return _run("gn-gen.sh", build_id=build_id)
 
 
-# ephemeral_disk (2026-10-30): the official (ThinLTO) build was evicted at ~24k of 63k steps for
-# "exceeding its memory request" while the build tree, ccache and bitcode objects grew. Modal gives up to 3 TiB of
-# real disk per container when asked; disk is billed at 1/20 of memory (1 TiB ~ 51 GiB), below our memory request.
-# memory=(request, limit), limit == request (2026-10-30): with only a request, Modal counts the page cache of the
-# 100+ GB build tree as usage and evicts the container under host pressure ("exceeding its memory request"; ThinLTO
-# builds died at 24k and 30k of 63k steps). A hard limit makes the kernel drop clean cache instead; a test wrote 20 GB
-# under an 8 GiB limit without a kill. Compilers + linker need far less than the limit.
+# ephemeral_disk: the build tree and caches need real disk; without it they count as memory.
+# memory=(request, limit) with limit == request: with a request only, Modal counts the page cache of the build tree as
+# usage and may evict the container. With a limit the kernel drops clean cache instead.
 @app.function(**COMMON, cpu=float(CFG["BUILD_CPU"]), memory=(int(CFG["BUILD_MEM_MIB"]), int(CFG["BUILD_MEM_MIB"])),
               timeout=24 * 3600, ephemeral_disk=int(CFG.get("BUILD_DISK_MIB", "1048576")))
 def build(targets: str = "chrome", hours: float = 6.0, chunk_min: int = 30, clean: bool = False,
@@ -173,7 +160,7 @@ def build(targets: str = "chrome", hours: float = 6.0, chunk_min: int = 30, clea
 
 
 # Small incremental builds (a few patched files + relink): 32 cores / 64 GiB, which Modal schedules much faster than
-# the big size (2026-10-28). Same script and caches as build().
+# the big size. Same script and caches as build().
 @app.function(**COMMON, cpu=32.0, memory=(65536, 65536), timeout=24 * 3600, ephemeral_disk=512 * 1024)
 def build_small(targets: str = "chrome", hours: float = 2.0, chunk_min: int = 30, clean: bool = False,
                 collect: bool = False, build_id: str = ""):

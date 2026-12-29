@@ -1,5 +1,5 @@
 #!/bin/bash
-# build-sysroot-compat.sh (2026-11-01): sysroot for the browser on older TVs (webOS 4.4 and newer: glibc 2.24-2.31),
+# build-sysroot-compat.sh: sysroot for the browser on older TVs (webOS 4.4 and newer: glibc 2.24-2.31),
 # saved as snapshot "sysroot-compat" (same directory name sysroot-tv, so args.gn and ninja paths stay the same).
 #
 # Starts from the normal sysroot (snapshot "sysroot", TV webOS 10 libraries, glibc 2.35) and replaces ONLY glibc:
@@ -11,7 +11,7 @@
 # A binary linked here asks only for glibc symbol versions <= 2.24, which webOS 4.4 and newer all have. The other
 # libraries stay the webOS 10 TV's: older TVs have the same libraries (webosbrew elf-verify, webOS 5.3.1: no missing
 # library, only glibc versions and wl_proxy_marshal_flags missing), and their glibc 2.34+ references are only
-# link-time noise (args-compat.gn: --allow-shlib-undefined).
+# link-time noise (patch 0031: --allow-shlib-undefined).
 . /opt/cn/container/lib.sh
 [ "$VARIANT" = compat ] || die "run this from the compat checkout (config.env VARIANT=compat)"
 S=$SYSROOT

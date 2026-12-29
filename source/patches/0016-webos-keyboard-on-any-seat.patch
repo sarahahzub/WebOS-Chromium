@@ -2,10 +2,9 @@
 # not on the first, so Chrome thought there was no keyboard and deactivated its window. Any seat with a keyboard
 # now counts. Patch 0015 covers the remaining activation cases.
 diff --git a/src/ui/ozone/platform/wayland/host/wayland_connection.cc b/src/ui/ozone/platform/wayland/host/wayland_connection.cc
-index 8ed3cf8e3..b2c754a8c 100644
 --- a/src/ui/ozone/platform/wayland/host/wayland_connection.cc
 +++ b/src/ui/ozone/platform/wayland/host/wayland_connection.cc
-@@ -409,7 +409,9 @@ bool WaylandConnection::SupportsSetWindowGeometry() const {
+@@ -401,7 +401,9 @@ bool WaylandConnection::SupportsSetWindowGeometry() const {
  }
  
  bool WaylandConnection::IsKeyboardAvailable() const {
@@ -17,7 +16,6 @@ index 8ed3cf8e3..b2c754a8c 100644
  
  wl::Object<wl_surface> WaylandConnection::CreateSurface() {
 diff --git a/src/ui/ozone/platform/wayland/host/wayland_seat_manager.cc b/src/ui/ozone/platform/wayland/host/wayland_seat_manager.cc
-index f6a29137c..19ed3ba60 100644
 --- a/src/ui/ozone/platform/wayland/host/wayland_seat_manager.cc
 +++ b/src/ui/ozone/platform/wayland/host/wayland_seat_manager.cc
 @@ -22,6 +22,7 @@
@@ -43,10 +41,9 @@ index f6a29137c..19ed3ba60 100644
 +
  }  // namespace ui
 diff --git a/src/ui/ozone/platform/wayland/host/wayland_seat_manager.h b/src/ui/ozone/platform/wayland/host/wayland_seat_manager.h
-index 087421778..1fcdcfe78 100644
 --- a/src/ui/ozone/platform/wayland/host/wayland_seat_manager.h
 +++ b/src/ui/ozone/platform/wayland/host/wayland_seat_manager.h
-@@ -50,6 +50,10 @@ class WaylandSeatManager {
+@@ -51,6 +51,10 @@ class WaylandSeatManager {
    void AddSeat(WaylandConnection* connection,
                 std::uint32_t seat_id,
                 wl_seat* seat);

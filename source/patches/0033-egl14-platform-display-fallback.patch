@@ -1,25 +1,45 @@
-# why: Chrome calls eglGetPlatformDisplay (EGL 1.5) without checking that the driver has it, and crashed at GPU start
+# why: Chrome calls eglGetPlatformDisplay (EGL 1.5) without checking that the driver has it, and crashes at GPU start
 # on TVs with EGL 1.4. Fall back to eglGetPlatformDisplayEXT when the driver lists a Wayland platform extension,
-# then to eglGetDisplay, as older Chromium did. EGL 1.5 drivers take the same path as before.
+# then to eglGetDisplay. EGL 1.5 drivers take the same path as without this patch. ANGLE's GLES backend opens the driver's
+# display by itself and gets the same last step: on older webOS Mali drivers eglGetDisplay(wl_display) can work without
+# EGL_EXT_platform_wayland, so it is tried before unrelated EGL devices.
+diff --git a/src/third_party/angle/src/libANGLE/renderer/gl/egl/FunctionsEGL.cpp b/src/third_party/angle/src/libANGLE/renderer/gl/egl/FunctionsEGL.cpp
+--- a/src/third_party/angle/src/libANGLE/renderer/gl/egl/FunctionsEGL.cpp
++++ b/src/third_party/angle/src/libANGLE/renderer/gl/egl/FunctionsEGL.cpp
+@@ -256,6 +256,12 @@ egl::Error FunctionsEGL::initialize(EGLAttrib platformType, EGLNativeDisplayType
+     if (platformType == EGL_PLATFORM_WAYLAND_EXT)
+     {
+         mEGLDisplay = getPlatformDisplay(platformType, nativeDisplay);
++        // webOS: some EGL 1.4 Mali drivers can open this wl_display only
++        // through eglGetDisplay. Keep the compositor connection we were given.
++        if (mEGLDisplay == EGL_NO_DISPLAY && nativeDisplay != EGL_DEFAULT_DISPLAY)
++        {
++            mEGLDisplay = mFnPtrs->getDisplayPtr(nativeDisplay);
++        }
+     }
+ #endif
+ #if defined(ANGLE_HAS_LIBDRM)
 diff --git a/src/ui/gl/gl_display.cc b/src/ui/gl/gl_display.cc
 --- a/src/ui/gl/gl_display.cc
 +++ b/src/ui/gl/gl_display.cc
-@@ -175,8 +175,54 @@
+@@ -154,8 +154,61 @@ EGLDisplay GetDisplayFromType(
      case DEFAULT:
      case SWIFT_SHADER: {
        if (native_display.GetPlatform() != 0) {
 -        return eglGetPlatformDisplay(native_display.GetPlatform(),
 -                                     reinterpret_cast<void*>(display), nullptr);
-+        // chromium-native (patch 0033): eglGetPlatformDisplay is EGL 1.5. The Mali drivers of older LG TVs are
-+        // EGL 1.4, so this pointer is null there and Chrome jumped to address 0.
++        // chromium-native (patch 0033): eglGetPlatformDisplay is EGL 1.5, and
++        // the Mali drivers of older LG TVs are EGL 1.4: the pointer can be
++        // null.
 +        if (g_driver_egl.fn.eglGetPlatformDisplayFn) {
 +          return eglGetPlatformDisplay(native_display.GetPlatform(),
-+                                       reinterpret_cast<void*>(display), nullptr);
++                                       reinterpret_cast<void*>(display),
++                                       nullptr);
 +        }
-+        // EGL 1.4: eglGetPlatformDisplayEXT only for a platform the driver lists. The LG CX (webOS 5.5, Mali-G51
-+        // r9p0) lists EGL_EXT_platform_base but no EGL_EXT/KHR_platform_wayland, and the EXT call returns
-+        // EGL_NO_DISPLAY (EGL_BAD_PARAMETER); eglGetDisplay(wl_display) works there.
-+        // These lines are LOG(ERROR) only so they reach browser.log (warnings are not written there).
++        // eglGetPlatformDisplayEXT only for a platform the driver lists: some
++        // drivers have EGL_EXT_platform_base without a Wayland platform. There
++        // the EXT call returns EGL_NO_DISPLAY and eglGetDisplay(wl_display)
++        // works.
 +        const EGLenum platform = native_display.GetPlatform();
 +        const char* client_ext_string =
 +            eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
@@ -32,10 +52,13 @@ diff --git a/src/ui/gl/gl_display.cc b/src/ui/gl/gl_display.cc
 +        using CnGetPlatformDisplayEXTProc =
 +            EGLDisplay(GL_BINDING_CALL*)(EGLenum, void*, const EGLint*);
 +        CnGetPlatformDisplayEXTProc get_platform_display_ext = nullptr;
-+        if (platform_listed && g_driver_egl.client_ext.b_EGL_EXT_platform_base &&
++        if (platform_listed &&
++            g_driver_egl.client_ext.b_EGL_EXT_platform_base &&
 +            g_driver_egl.fn.eglGetProcAddressFn) {
-+          get_platform_display_ext = reinterpret_cast<CnGetPlatformDisplayEXTProc>(
-+              g_driver_egl.fn.eglGetProcAddressFn("eglGetPlatformDisplayEXT"));
++          get_platform_display_ext =
++              reinterpret_cast<CnGetPlatformDisplayEXTProc>(
++                  g_driver_egl.fn.eglGetProcAddressFn(
++                      "eglGetPlatformDisplayEXT"));
 +        }
 +        if (get_platform_display_ext) {
 +          EGLDisplay ext_display = get_platform_display_ext(
@@ -53,10 +76,12 @@ diff --git a/src/ui/gl/gl_display.cc b/src/ui/gl/gl_display.cc
 +                                         : "a Wayland platform extension")
 +                     << ", using eglGetDisplay";
 +        }
-+        // EGL_PLATFORM=wayland (run.sh) tells the driver what the native display is.
++        // EGL_PLATFORM=wayland (run.sh) tells the driver what the native
++        // display is.
 +        EGLDisplay legacy_display = eglGetDisplay(display);
 +        LOG(ERROR) << "cn: eglGetDisplay "
-+                   << (legacy_display != EGL_NO_DISPLAY ? "OK" : "gave no display");
++                   << (legacy_display != EGL_NO_DISPLAY ? "OK"
++                                                        : "gave no display");
 +        return legacy_display;
        }
        return eglGetDisplay(display);

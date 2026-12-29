@@ -1,0 +1,244 @@
+# why: Older TVs lack Wayland interfaces that Chromium takes for granted.
+# - text_model without the input panel rect requests (fewer than 15 requests): they are not sent.
+# - No wl_subcompositor: CreateSubsurface returns null, bubbles and overlays that need a subsurface stay hidden.
+# - No wl_data_device_manager: the data and window drag controllers don't exist, and their users return the result of a
+#   drag that didn't happen.
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_text_model_wrapper.cc b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_text_model_wrapper.cc
+--- a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_text_model_wrapper.cc
++++ b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_text_model_wrapper.cc
+@@ -28,12 +28,33 @@
+ #include "ui/ozone/platform/wayland/host/wayland_input_method_context.h"
+ #include "ui/ozone/platform/wayland/host/wayland_seat.h"
+ 
++// chromium-native (patch 0035): weak, so a TV without the text_model interface
++// still loads.
++#pragma weak text_model_interface
++
+ namespace ui {
+ 
+ namespace {
+ 
+ constexpr std::uint32_t kSerial = 0;
+ 
++// chromium-native (patch 0035): webOS 4.4 TVs have a text_model with fewer
++// requests. The input panel rect requests are sent only when the interface has
++// at least this many requests. The check runs once and logs one line.
++constexpr int kInputPanelRectMinRequests = 15;
++
++bool HasInputPanelRectRequests() {
++  static const bool has_requests = [] {
++    const int count =
++        &text_model_interface ? text_model_interface.method_count : 0;
++    LOG(INFO) << "text_model has " << count
++              << " requests; input panel rect requests "
++              << (count >= kInputPanelRectMinRequests ? "on" : "off");
++    return count >= kInputPanelRectMinRequests;
++  }();
++  return has_requests;
++}
++
+ // The enter key appearance on the (virtual keyboard) input panel.
+ enum class EnterKeyType : std::uint32_t {
+   kDefault = 0,   // the default Enter key
+@@ -257,10 +278,16 @@ void WebosTextModelWrapper::SetInputPanelRect(std::int32_t x,
+                                               std::int32_t y,
+                                               std::uint32_t width,
+                                               std::uint32_t height) {
++  if (!HasInputPanelRectRequests()) {
++    return;
++  }
+   text_model_set_input_panel_rect(text_model_.get(), x, y, width, height);
+ }
+ 
+ void WebosTextModelWrapper::ResetInputPanelRect() {
++  if (!HasInputPanelRectRequests()) {
++    return;
++  }
+   text_model_reset_input_panel_rect(text_model_.get());
+ }
+ 
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_bubble.cc b/src/ui/ozone/platform/wayland/host/wayland_bubble.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_bubble.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_bubble.cc
+@@ -162,7 +162,9 @@ void WaylandBubble::AddToParentAsSubsurface() {
+ 
+   subsurface_ =
+       root_surface()->CreateSubsurface(parent_window()->root_surface());
+-  CHECK(subsurface_, base::NotFatalUntil::M163);
++  if (!subsurface_) {
++    return;
++  }
+ 
+   SetSubsurfacePosition();
+ 
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_event_source.cc b/src/ui/ozone/platform/wayland/host/wayland_event_source.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_event_source.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_event_source.cc
+@@ -898,7 +898,12 @@ void WaylandEventSource::OnTouchFrame() {
+ void WaylandEventSource::OnTouchFocusChanged(WaylandWindow* window) {
+   // If a window dragging session is active (and touch-based), transfer the
+   // touch points to it.
+-  auto drag_source = connection_->window_drag_controller()->drag_source();
++  // chromium-native (patch 0035): no drag controller without
++  // wl_data_device_manager.
++  auto* window_drag_controller = connection_->window_drag_controller();
++  auto drag_source = window_drag_controller
++                         ? window_drag_controller->drag_source()
++                         : std::nullopt;
+   if (drag_source && window) {
+     CHECK_EQ(*drag_source, mojom::DragEventSource::kTouch,
+              base::NotFatalUntil::M163);
+@@ -1071,7 +1076,12 @@ void WaylandEventSource::OnWindowRemoved(WaylandWindow* window) {
+   // If a window dragging session is active and is touch-based, verify if there
+   // is a valid target window to transfer the touch points to.
+   if (auto* target_window = window_manager_->GetCurrentTouchFocusedWindow()) {
+-    auto drag_source = connection_->window_drag_controller()->drag_source();
++    // chromium-native (patch 0035): no drag controller without
++    // wl_data_device_manager.
++    auto* window_drag_controller = connection_->window_drag_controller();
++    auto drag_source = window_drag_controller
++                           ? window_drag_controller->drag_source()
++                           : std::nullopt;
+     if (drag_source && *drag_source == mojom::DragEventSource::kTouch) {
+       for (auto& touch_point : touch_points_) {
+         touch_point.second->window = target_window;
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_frame_manager.cc b/src/ui/ozone/platform/wayland/host/wayland_frame_manager.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_frame_manager.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_frame_manager.cc
+@@ -370,6 +370,10 @@ void WaylandFrameManager::PlayBackFrame(std::unique_ptr<WaylandFrame> frame) {
+           surface->Commit(false);
+         }
+       }
++    } else if (!connection_->subcompositor()) {
++      // chromium-native (patch 0035): no wl_subcompositor, so this overlay has
++      // no subsurface to show on. Skip it.
++      continue;
+     } else {
+       bool needs_commit = subsurface->ConfigureAndShowSurface(
+           config.bounds_rect, root_config.bounds_rect,
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_subsurface.cc b/src/ui/ozone/platform/wayland/host/wayland_subsurface.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_subsurface.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_subsurface.cc
+@@ -89,7 +89,11 @@ void WaylandSubsurface::CreateSubsurface() {
+   wayland_surface_.SetRootWindow(parent_);
+ 
+   wl_subcompositor* subcompositor = connection_->subcompositor();
+-  CHECK(subcompositor, base::NotFatalUntil::M163);
++  // chromium-native (patch 0035): without wl_subcompositor there is no
++  // subsurface; subsurface_ stays null.
++  if (!subcompositor) {
++    return;
++  }
+   subsurface_ = wayland_surface()->CreateSubsurface(parent_->root_surface());
+   position_dip_ = {0, 0};
+ 
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_surface.cc b/src/ui/ozone/platform/wayland/host/wayland_surface.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_surface.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_surface.cc
+@@ -505,7 +505,16 @@ wl::Object<wl_subsurface> WaylandSurface::CreateSubsurface(
+     WaylandSurface* parent) {
+   CHECK(parent, base::NotFatalUntil::M163);
+   wl_subcompositor* subcompositor = connection_->subcompositor();
+-  CHECK(subcompositor, base::NotFatalUntil::M163);
++  if (!subcompositor) {
++    // chromium-native (patch 0035): a compositor without wl_subcompositor
++    // (webOS 4.4) cannot show subsurfaces.
++    static bool log_once = false;
++    if (!log_once) {
++      log_once = true;
++      LOG(ERROR) << "No wl_subcompositor: subsurfaces are off";
++    }
++    return wl::Object<wl_subsurface>();
++  }
+   wl::Object<wl_subsurface> subsurface(wl_subcompositor_get_subsurface(
+       subcompositor, surface_.get(), parent->surface_.get()));
+   return subsurface;
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc b/src/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
+@@ -976,31 +976,51 @@ base::WeakPtr<WaylandWindow> WaylandToplevelWindow::AsWeakPtr() {
+ 
+ bool WaylandToplevelWindow::IsClientControlledWindowMovementSupported() const {
+   auto* window_drag_controller = connection()->window_drag_controller();
+-  CHECK(window_drag_controller, base::NotFatalUntil::M163);
++  // chromium-native (patch 0035): no drag controller without
++  // wl_data_device_manager.
++  if (!window_drag_controller) {
++    return false;
++  }
+   return window_drag_controller->IsWindowDragProtocolAvailable();
+ }
+ 
+ bool WaylandToplevelWindow::ShouldReleaseCaptureForDrag(
+     ui::OSExchangeData* data) const {
+   auto* data_drag_controller = connection()->data_drag_controller();
+-  CHECK(data_drag_controller, base::NotFatalUntil::M163);
++  // chromium-native (patch 0035): no drag controller without
++  // wl_data_device_manager.
++  if (!data_drag_controller) {
++    return false;
++  }
+   return data_drag_controller->ShouldReleaseCaptureForDrag(data);
+ }
+ 
+ bool WaylandToplevelWindow::RunMoveLoop(const gfx::Vector2d& drag_offset) {
+-  CHECK(connection()->window_drag_controller(), base::NotFatalUntil::M163);
++  // chromium-native (patch 0035): no drag controller without
++  // wl_data_device_manager.
++  if (!connection()->window_drag_controller()) {
++    return false;
++  }
+   return connection()->window_drag_controller()->Drag(this, drag_offset);
+ }
+ 
+ void WaylandToplevelWindow::EndMoveLoop() {
+-  CHECK(connection()->window_drag_controller(), base::NotFatalUntil::M163);
++  // chromium-native (patch 0035): no drag controller without
++  // wl_data_device_manager.
++  if (!connection()->window_drag_controller()) {
++    return;
++  }
+   connection()->window_drag_controller()->StopDragging();
+ }
+ 
+ void WaylandToplevelWindow::StartWindowDraggingSessionIfNeeded(
+     ui::mojom::DragEventSource event_source,
+     bool allow_system_drag) {
+-  CHECK(connection()->window_drag_controller(), base::NotFatalUntil::M163);
++  // chromium-native (patch 0035): no drag controller without
++  // wl_data_device_manager.
++  if (!connection()->window_drag_controller()) {
++    return;
++  }
+   // If extended-drag and xdg-toplevel-drag are not available and
+   // |allow_system_drag| is set, this is no-op and WaylandDataDragController is
+   // assumed to be used instead. i.e: Fallback to a simpler window drag UX based
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_window.cc b/src/ui/ozone/platform/wayland/host/wayland_window.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_window.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_window.cc
+@@ -426,7 +426,10 @@ bool WaylandWindow::StartDrag(
+     base::OnceClosure drag_started_callback,
+     WmDragHandler::DragFinishedCallback drag_finished_callback,
+     WmDragHandler::LocationDelegate* location_delegate) {
+-  if (!connection_->data_drag_controller()->StartSession(data, operations,
++  // chromium-native (patch 0035): no drag controller without
++  // wl_data_device_manager.
++  if (!connection_->data_drag_controller() ||
++      !connection_->data_drag_controller()->StartSession(data, operations,
+                                                          source, this)) {
+     return false;
+   }
+@@ -1190,8 +1193,11 @@ void WaylandWindow::OnDragSessionClose(DragOperation operation) {
+   // the data drag controller.
+   // TODO: crbug.com/40238145 - Refactor this per discussion at
+   // crrev.com/c/5570335/comment/0b8811fc_818028c9/.
+-  if (alive &&
+-      !connection->data_drag_controller()->IsWindowDragSessionRunning()) {
++  // chromium-native (patch 0035): with no drag controller, no window drag
++  // session can be running.
++  auto* data_drag_controller = connection->data_drag_controller();
++  if (alive && !(data_drag_controller &&
++                 data_drag_controller->IsWindowDragSessionRunning())) {
+     connection->event_source()->ReleasePressedPointerButtons(this,
+                                                              EventTimeForNow());
+     // The compositor owns the touch sequences for the duration of the drag and

@@ -1,0 +1,144 @@
+# why: Fix two final link errors on Chromium 159 for webOS ARMv7 Thumb with TV libwayland:
+# - Remove neva's RUY_OPT_SET=(~RUY_OPT_BIT_ASM) override in third_party/ruy/BUILD.gn (which broke
+#   linking against third_party/tflite's Neon asm calls) and build ruy_kernel_arm/ruy_pack_arm with
+#   -marm when arm_use_thumb is enabled so the Neon asm kernels compile cleanly.
+# - Guard wl_fixes (added in Wayland 1.24) under !defined(OS_WEBOS) because the TV's libwayland-client.so.0
+#   does not export wl_fixes_interface.
+diff --git a/src/third_party/ruy/BUILD.gn b/src/third_party/ruy/BUILD.gn
+--- a/src/third_party/ruy/BUILD.gn
++++ b/src/third_party/ruy/BUILD.gn
+@@ -17,12 +17,9 @@ config("ruy_shared_config") {
+     cflags = [ "-Wno-inline-asm" ]
+   }
+ 
+-  # NOTE(neva): Workaround to fix webruntime compilation on Yocto 4.0 base.
+-  # We do not use assembly code for Thumb to avoid compilation failure.
+-  # See https://github.com/google/ruy/issues/284.
+-  if (current_cpu == "arm" && arm_use_thumb) {
+-    defines = [ "RUY_OPT_SET=(~RUY_OPT_BIT_ASM)" ]
+-  }
++  # chromium-native (patch 0082): ruy's ARM32 asm kernels and packers are
++  # compiled in ARM mode below instead of disabling RUY_OPT_BIT_ASM, so
++  # third_party/tflite stays ABI-compatible.
+ }
+ 
+ # We skip cmake's |ruy_0_Wall_Wcxx14_compat_Wextra_Wundef|, |ruy_1_mfpu_neon|,
+@@ -349,6 +346,9 @@ source_set("ruy_kernel_arm") {
+     "src/ruy/kernel_arm64.cc",
+   ]
+   configs += [ ":ruy_shared_config" ]
++  if (current_cpu == "arm" && arm_use_thumb) {
++    cflags = [ "-marm" ]
++  }
+   deps = [
+     ":ruy_asm_helpers",
+     ":ruy_check_macros",
+@@ -371,6 +371,9 @@ source_set("ruy_pack_arm") {
+     "src/ruy/pack_arm.h",
+   ]
+   configs += [ ":ruy_shared_config" ]
++  if (current_cpu == "arm" && arm_use_thumb) {
++    cflags = [ "-marm" ]
++  }
+   deps = [
+     ":ruy_asm_helpers",
+     ":ruy_check_macros",
+diff --git a/src/ui/ozone/platform/wayland/common/wayland_object.cc b/src/ui/ozone/platform/wayland/common/wayland_object.cc
+--- a/src/ui/ozone/platform/wayland/common/wayland_object.cc
++++ b/src/ui/ozone/platform/wayland/common/wayland_object.cc
+@@ -268,6 +268,8 @@ IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(wl_output, delete_output)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(wl_pointer, delete_pointer)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(wl_seat, delete_seat)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(wl_touch, delete_touch)
++#if !defined(OS_WEBOS)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS(wl_fixes)
++#endif
+ 
+ }  // namespace wl
+diff --git a/src/ui/ozone/platform/wayland/common/wayland_object.h b/src/ui/ozone/platform/wayland/common/wayland_object.h
+--- a/src/ui/ozone/platform/wayland/common/wayland_object.h
++++ b/src/ui/ozone/platform/wayland/common/wayland_object.h
+@@ -219,6 +219,8 @@ DECLARE_WAYLAND_OBJECT_TRAITS(zxdg_exporter_v2)
+ DECLARE_WAYLAND_OBJECT_TRAITS(zxdg_output_manager_v1)
+ DECLARE_WAYLAND_OBJECT_TRAITS(zxdg_output_v1)
+ DECLARE_WAYLAND_OBJECT_TRAITS(zxdg_toplevel_decoration_v1)
++#if !defined(OS_WEBOS)
+ DECLARE_WAYLAND_OBJECT_TRAITS(wl_fixes)
++#endif
+ 
+ #endif  // UI_OZONE_PLATFORM_WAYLAND_COMMON_WAYLAND_OBJECT_H_
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_connection.cc b/src/ui/ozone/platform/wayland/host/wayland_connection.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_connection.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_connection.cc
+@@ -104,7 +104,9 @@ constexpr uint32_t kMaxXdgToplevelDragVersion = 1;
+ constexpr uint32_t kMaxXdgOutputManagerVersion = 3;
+ constexpr uint32_t kMaxKeyboardShortcutsInhibitManagerVersion = 1;
+ constexpr uint32_t kMaxWpContentTypeVersion = 1;
++#if !defined(OS_WEBOS)
+ constexpr uint32_t kMaxFixesVersion = 2;
++#endif
+ 
+ int64_t ConvertTimespecToMicros(const struct timespec& ts) {
+   // On 32-bit systems, the calculation cannot overflow int64_t.
+@@ -154,9 +156,11 @@ WaylandConnection::WaylandConnection() = default;
+ #endif  // !BUILDFLAG(IS_NEVA_APPRUNTIME)
+ 
+ WaylandConnection::~WaylandConnection() {
++#if !defined(OS_WEBOS)
+   if (fixes_ && registry_) {
+     wl_fixes_destroy_registry(fixes_.get(), registry_.get());
+   }
++#endif
+   if (wayland_output_manager() && wayland_output_manager()->wayland_screen()) {
+     wayland_output_manager()->wayland_screen()->ResetConnection();
+   }
+@@ -691,14 +695,20 @@ void WaylandConnection::OnGlobalRemove(void* data,
+     self->output_manager_->RemoveWaylandOutput(name);
+   }
+ 
++#if !defined(OS_WEBOS)
+   if (self->SupportsAckGlobalRemove()) {
+     wl_fixes_ack_global_remove(self->fixes_.get(), registry, name);
+   }
++#endif
+ }
+ 
+ bool WaylandConnection::SupportsAckGlobalRemove() const {
++#if !defined(OS_WEBOS)
+   return fixes_ && wl::get_version_of_object(fixes_.get()) >=
+                        WL_FIXES_ACK_GLOBAL_REMOVE_SINCE_VERSION;
++#else
++  return false;
++#endif
+ }
+ 
+ // static
+@@ -910,6 +920,7 @@ void WaylandConnection::HandleGlobal(wl_registry* registry,
+     if (output_manager_) {
+       output_manager_->InitializeAllXdgOutputs();
+     }
++#if !defined(OS_WEBOS)
+   } else if (!fixes_ && UNSAFE_TODO(strcmp(interface, "wl_fixes")) == 0) {
+     fixes_ =
+         wl::Bind<wl_fixes>(registry, name, std::min(version, kMaxFixesVersion));
+@@ -917,6 +928,7 @@ void WaylandConnection::HandleGlobal(wl_registry* registry,
+       LOG(ERROR) << "Failed to bind to wl_fixes global";
+       return;
+     }
++#endif
+   }
+ 
+   available_globals_.emplace_back(interface, version);
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_connection.h b/src/ui/ozone/platform/wayland/host/wayland_connection.h
+--- a/src/ui/ozone/platform/wayland/host/wayland_connection.h
++++ b/src/ui/ozone/platform/wayland/host/wayland_connection.h
+@@ -459,7 +459,9 @@ class WaylandConnection {
+   wl::Object<zxdg_output_manager_v1> xdg_output_manager_;
+   wl::Object<wp_fractional_scale_manager_v1> fractional_scale_manager_v1_;
+   wl::Object<xdg_toplevel_icon_manager_v1> toplevel_icon_manager_v1_;
++#if !defined(OS_WEBOS)
+   wl::Object<wl_fixes> fixes_;
++#endif
+ 
+   // Manages Wayland windows.
+   WaylandWindowManager window_manager_{this};

@@ -1,5 +1,4 @@
-# sysroot-pinned.txt: the exact Ubuntu 22.04 packages of the Beta sysroot (snapshot sysroot of 2026-10-27, build
-# 20261027T050655Z), for SYSROOT_SOURCE=public (build-sysroot.sh). One .deb per line: <file> <sha256>.
+# sysroot-pinned.txt: the exact Ubuntu 22.04 packages of the sysroot for SYSROOT_SOURCE=public (build-sysroot.sh). One .deb per line: <file> <sha256>.
 # Downloaded from https://launchpad.net/ubuntu/+archive/primary/+files/<file>, which keeps every published version.
 # Section [armhf]: unpacked into the sysroot (step 2). Section [armel-cross]: soft-float crt/libgcc/loader (step 2b).
 [armhf]

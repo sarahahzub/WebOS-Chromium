@@ -1,0 +1,26 @@
+# why: On Chromium 159, UnpackedInstaller::LoadFromCommandLine runs PreloadCheckGroup asynchronously before
+# calling InstallExtension(), so StartupBrowserCreator opens chrome://new-tab-page/ (spawning a persistent
+# --ntp-process renderer, ~33 MiB Private_Dirty / ~74 MiB PSS) before TV Tools registers its New Tab override.
+# On webOS, install the bundled TV Tools extension synchronously so cold boot opens home.html directly inside
+# TV Tools' own --extension-process.
+diff --git a/src/extensions/browser/unpacked_installer.cc b/src/extensions/browser/unpacked_installer.cc
+--- a/src/extensions/browser/unpacked_installer.cc
++++ b/src/extensions/browser/unpacked_installer.cc
+@@ -190,6 +190,17 @@ bool UnpackedInstaller::LoadFromCommandLine(const base::FilePath& path_in,
+   extension()->permissions_data()->BindToCurrentThread();
+   PermissionsUpdater(browser_context_, PermissionsUpdater::InitFlag::kTransient)
+       .InitializePermissions(extension());
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0083): install the bundled TV Tools extension
++  // synchronously so its chrome_url_overrides entry is registered before the
++  // startup tab opens chrome://newtab/, avoiding an unused built-in NTP
++  // renderer process.
++  if (extension()->id() == extension_misc::kTvToolsExtensionId) {
++    InstallExtension();
++    *extension_id = extension()->id();
++    return true;
++  }
++#endif
+   StartInstallChecks();
+ 
+   *extension_id = extension()->id();

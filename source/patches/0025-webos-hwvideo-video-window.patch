@@ -3,45 +3,169 @@
 # its id to the launcher and moves it to the hole's rectangle. It unmutes the window only when the launcher found
 # that the compositor accepts that request ($CN_EXPORTED_SET_PROPERTY). No opaque region is set while hardware
 # video is on.
+# - A page can hold several videos, the TV has one video plane. The holes carry their video's token, the launcher tells
+#   whose stream it plays (VSIZE), and only that video's box moves the plane.
+# - Rounding can make a full screen video's box one or two pixels larger than the screen (a 1281 px wide player on a
+#   1280 px screen), and some TVs then show no picture. These pixels are cut off.
+# - webOS 4 has no exported video window, and some of its TVs lack the interfaces: weak references let the browser load,
+#   and the launcher gets the box and places the picture itself.
+diff --git a/src/components/viz/service/display/direct_renderer.cc b/src/components/viz/service/display/direct_renderer.cc
+--- a/src/components/viz/service/display/direct_renderer.cc
++++ b/src/components/viz/service/display/direct_renderer.cc
+@@ -56,6 +56,15 @@
+ #include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/geometry/transform_util.h"
+ 
++// chromium-native (patch 0023): defined in ozone
++// (wayland_extensions_webos_impl.cc); weak so viz still links without it.
++extern "C" __attribute__((weak)) void cn_video_hole_geometry(
++    uint64_t token_high,
++    uint64_t token_low,
++    int x,
++    int y,
++    int w,
++    int h);
+ 
+ namespace viz {
+ 
+@@ -67,6 +76,9 @@ namespace {
+ void CnReportVideoHole(const base::UnguessableToken& token,
+                        const gfx::Rect& r) {
+   if (cn_video_hole_geometry) {
++    cn_video_hole_geometry(token.GetHighForSerialization(),
++                           token.GetLowForSerialization(), r.x(), r.y(),
++                           r.width(), r.height());
+   }
+ }
+ 
 diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos_impl.cc b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos_impl.cc
-index a0837dba4..aabc05139 100644
 --- a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos_impl.cc
 +++ b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos_impl.cc
-@@ -19,12 +19,194 @@
- #include <algorithm>
- #include <cstring>
- #include <wayland-webos-extension-client-protocol.h>
-+#include <wayland-webos-foreign-client-protocol.h>  // chromium-native (patch 0023)
-+
+@@ -16,14 +16,416 @@
+ 
+ #include "ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos_impl.h"
+ 
 +#include <sys/socket.h>
 +#include <sys/un.h>
 +#include <unistd.h>
++#include <wayland-webos-extension-client-protocol.h>
++#include <wayland-webos-foreign-client-protocol.h>  // chromium-native (patch 0023)
 +
+ #include <algorithm>
++#include <array>
 +#include <atomic>
 +#include <cstdlib>
+ #include <cstring>
+-#include <wayland-webos-extension-client-protocol.h>
  
- #include "base/logging.h"
 +#include "base/functional/bind.h"
+ #include "base/logging.h"
 +#include "base/memory/scoped_refptr.h"
 +#include "base/task/single_thread_task_runner.h"
 +#include "base/time/time.h"
 +#include "ui/gfx/geometry/rect.h"
+ #include "ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h"
 +#include "ui/ozone/platform/wayland/host/wayland_connection.h"
 +#include "ui/ozone/platform/wayland/host/wayland_surface.h"
 +#include "ui/ozone/platform/wayland/host/wayland_window.h"
 +#include "ui/ozone/platform/wayland/host/wayland_window_manager.h"
+ #include "ui/ozone/platform/wayland/host/xdg_popup.h"
+ #include "ui/ozone/platform/wayland/host/xdg_toplevel.h"
 +#include "ui/platform_window/platform_window_init_properties.h"
- #include "ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h"
- 
- namespace ui {
- 
-+// chromium-native (patch 0023) ----------------------------------------------------------------------------------
-+// Hardware video through the app's launcher (bin/run = cnrun, $CN_MEDIA_SOCK). LSM shows the TV's video plane only
-+// for a video window exported from the app's own window surface (one exported by the launcher's separate Wayland
-+// connection stayed black), so the browser exports it here, sends the window id to the launcher (WINID) for NDL,
-+// and places the plane at viz's video hole rect (cn_video_hole_geometry, called from viz's DirectRenderer).
++
++// chromium-native (patch 0025): webOS 4.4 TVs do not all have these interfaces.
++// Weak references let the browser load there. The foreign bind below is skipped
++// when wl_webos_foreign_interface is absent.
++#pragma weak wl_webos_foreign_interface
++#pragma weak wl_webos_exported_interface
++
++namespace ui {
++
++// chromium-native (patch 0023): hardware video through the app's launcher
++// ($CN_MEDIA_SOCK). LSM shows the TV's video plane only for a video window
++// exported from the app's own window surface, so the browser exports it here,
++// sends the window id to the launcher (WINID) for NDL, and places the plane at
++// viz's video hole (cn_video_hole_geometry, called by viz's DirectRenderer).
 +namespace {
-+constexpr uint32_t kCnWinId = 7, kCnVideoSize = 8;
++// The launcher's messages (package/launcher/cnrun.c).
++constexpr uint32_t kCnGeometry = 5, kCnWinId = 7, kCnVideoSize = 8;
++
++// A new connection to the launcher, -1 if there is none.
++int CnConnectLauncher() {
++  const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  sockaddr_un address{};
++  address.sun_family = AF_UNIX;
++  strncpy(address.sun_path, getenv("CN_MEDIA_SOCK"),
++          sizeof(address.sun_path) - 1);
++  if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&address),
++                        sizeof(address)) != 0) {
++    PLOG(ERROR) << "cn-ndl: launcher socket";
++    if (fd >= 0) {
++      close(fd);
++    }
++    return -1;
++  }
++  return fd;
++}
++
++// Tells the launcher the place of the video with this token, in viz's pixels.
++bool CnSendVideoBox(int fd,
++                    uint64_t token_high,
++                    uint64_t token_low,
++                    const gfx::Rect& box,
++                    int flags) {
++  struct {
++    uint32_t type, len;
++    uint64_t token[2];
++    int32_t x, y, w, h;
++  } message = {kCnGeometry, 32,      {token_high, token_low},
++               box.x(),     box.y(), box.width(),
++               box.height()};
++  static_assert(sizeof(message) == 8 + 32);
++  return send(fd, &message, sizeof(message), flags | MSG_NOSIGNAL) ==
++         static_cast<ssize_t>(sizeof(message));
++}
++
++// chromium-native (patch 0025): a page can hold several videos, each with a box
++// of its own, and the TV's one decoder plays one of them. The boxes seen last,
++// by the video's token.
++class CnBoxes {
++ public:
++  // False if this video's box is unchanged.
++  bool Set(uint64_t token_high, uint64_t token_low, const gfx::Rect& rect) {
++    Box* box = Find(token_high, token_low);
++    if (box && box->rect == rect) {
++      return false;
++    }
++    if (!box) {
++      box = &boxes_[next_++ % 8];
++    }
++    *box = {token_high, token_low, rect};
++    return true;
++  }
++  // The box of this video; empty if it is not known.
++  gfx::Rect Get(uint64_t token_high, uint64_t token_low) {
++    const Box* box = Find(token_high, token_low);
++    return box ? box->rect : gfx::Rect();
++  }
++
++ private:
++  struct Box {
++    uint64_t token_high = 0, token_low = 0;
++    gfx::Rect rect;
++  };
++  Box* Find(uint64_t token_high, uint64_t token_low) {
++    for (Box& box : boxes_) {
++      if (box.token_high == token_high && box.token_low == token_low) {
++        return &box;
++      }
++    }
++    return nullptr;
++  }
++  std::array<Box, 8> boxes_;
++  size_t next_ = 0;
++};
++
 +struct CnVideoExport {
 +  WaylandConnection* connection = nullptr;
 +  wl_webos_foreign* foreign = nullptr;
@@ -51,7 +175,12 @@ index a0837dba4..aabc05139 100644
 +  int fd = -1, tries = 0;
 +  gfx::Rect last_dst;
 +  gfx::Size last_src, video_size;
-+  bool unmuted = false;
++  // chromium-native (patch 0025): the video that has the decoder (0: not known
++  // yet), the boxes on the page, and how often to look for the launcher's
++  // message without a new frame (CnLookAgain).
++  uint64_t owner_high = 0, owner_low = 0;
++  CnBoxes boxes;
++  int looks_left = 0;
 +};
 +CnVideoExport* g_cn = nullptr;
 +std::atomic<bool> g_cn_ready{false};
@@ -61,26 +190,31 @@ index a0837dba4..aabc05139 100644
 +  return s && *s;
 +}
 +
-+// wl_webos_exported.set_property is "since 2" on a version-1 object (LG's protocol). The launcher tests whether this
-+// TV's compositor accepts it ($CN_EXPORTED_SET_PROPERTY, cnrun.c probe_set_property); a compositor that checks
-+// versions ends our Wayland connection on it. Unset (an older launcher): send it, as before.
++// wl_webos_exported.set_property is "since 2" on a version-1 object (LG's
++// protocol). The launcher tests whether this TV's compositor accepts it
++// ($CN_EXPORTED_SET_PROPERTY, cnrun.c probe_set_property); a compositor that
++// checks versions ends our Wayland connection on it. Unset: send it.
 +bool CnSetPropertyOk() {
-+  static const bool ok = !getenv("CN_EXPORTED_SET_PROPERTY") || *getenv("CN_EXPORTED_SET_PROPERTY") != '0';
++  static const bool ok = !getenv("CN_EXPORTED_SET_PROPERTY") ||
++                         *getenv("CN_EXPORTED_SET_PROPERTY") != '0';
 +  return ok;
 +}
 +
-+void CnAssigned(void* data, wl_webos_exported* exported, const char* window_id, uint32_t exported_type) {
++// NDL API 1 (webOS 4, launcher CN_NDL_API=old) has no wl_webos_foreign: no
++// exported window is made.
++bool CnOldNdlApi() {
++  const char* s = getenv("CN_NDL_API");
++  return s && !strcmp(s, "old");
++}
++
++void CnAssigned(void* data,
++                wl_webos_exported* exported,
++                const char* window_id,
++                uint32_t exported_type) {
 +  g_cn->window_id = window_id ? window_id : "";
 +  LOG(WARNING) << "cn-ndl: video window id " << g_cn->window_id;
-+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-+  sockaddr_un a{};
-+  a.sun_family = AF_UNIX;
-+  strncpy(a.sun_path, getenv("CN_MEDIA_SOCK"), sizeof(a.sun_path) - 1);
-+  if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
-+    PLOG(ERROR) << "cn-ndl: launcher socket";
-+    if (fd >= 0) {
-+      close(fd);
-+    }
++  const int fd = CnConnectLauncher();
++  if (fd < 0) {
 +    return;
 +  }
 +  uint32_t hdr[2] = {kCnWinId, static_cast<uint32_t>(g_cn->window_id.size())};
@@ -91,20 +225,22 @@ index a0837dba4..aabc05139 100644
 +    return;
 +  }
 +  g_cn->fd = fd;
-+  // Place and unmute the video window right away, before the launcher's NDL loads a stream: the standalone test
-+  // that showed a picture (tools/tv/ndltest2.c "mainsurf") did exactly this; doing it only once a video hole
-+  // appeared (after the load) stayed black. Later holes move it (CnSetGeometry).
-+  wl_region* source_region = wl_compositor_create_region(g_cn->connection->compositor());
++  // Place and unmute the video window before the launcher's NDL loads a stream;
++  // doing it only when a video hole appears leaves the picture black. Later
++  // holes move it (CnSetGeometry).
++  wl_region* source_region =
++      wl_compositor_create_region(g_cn->connection->compositor());
 +  wl_region_add(source_region, 0, 0, 1920, 1080);
-+  wl_region* dest_region = wl_compositor_create_region(g_cn->connection->compositor());
++  wl_region* dest_region =
++      wl_compositor_create_region(g_cn->connection->compositor());
 +  wl_region_add(dest_region, 0, 0, 1920, 1080);
-+  wl_webos_exported_set_exported_window(g_cn->exported, source_region, dest_region);
++  wl_webos_exported_set_exported_window(g_cn->exported, source_region,
++                                        dest_region);
 +  wl_region_destroy(dest_region);
 +  wl_region_destroy(source_region);
 +  if (CnSetPropertyOk()) {
 +    wl_webos_exported_set_property(g_cn->exported, "mute", "off");
 +  }
-+  g_cn->unmuted = true;
 +  g_cn->connection->Flush();
 +  g_cn_ready.store(true, std::memory_order_release);
 +}
@@ -115,131 +251,244 @@ index a0837dba4..aabc05139 100644
 +  }
 +  WaylandWindow* owner = nullptr;
 +  for (WaylandWindow* w : g_cn->connection->window_manager()->GetAllWindows()) {
-+    if (w->type() == PlatformWindowType::kWindow && w->root_surface() && w->root_surface()->surface()) {
++    if (w->type() == PlatformWindowType::kWindow && w->root_surface() &&
++        w->root_surface()->surface()) {
 +      owner = w;
 +      break;
 +    }
 +  }
 +  if (!owner) {
 +    if (++g_cn->tries < 240) {
-+      g_cn->task_runner->PostDelayedTask(FROM_HERE, base::BindOnce(&CnMaybeExport), base::Milliseconds(500));
++      g_cn->task_runner->PostDelayedTask(
++          FROM_HERE, base::BindOnce(&CnMaybeExport), base::Milliseconds(500));
 +    }
 +    return;
 +  }
-+  // exported type: 0 video_object (default), 2 transparent_object, 3 opaque_object ("always needs to punch through
-+  // other windows"). $CN_EXPORT_TYPE is set by the launcher from /tmp/<appid>/media.opts (export=N) for TV tests.
++  // exported type: 0 video_object (default), 2 transparent_object, 3
++  // opaque_object ("always needs to punch through other windows").
++  // $CN_EXPORT_TYPE is set by the launcher from /tmp/<appid>/media.opts
++  // (export=N) for TV tests.
 +  const char* et = getenv("CN_EXPORT_TYPE");
-+  const uint32_t export_type = (et && *et >= '0' && *et <= '3') ? static_cast<uint32_t>(*et - '0') : 0;
-+  g_cn->exported = wl_webos_foreign_export_element(g_cn->foreign, owner->root_surface()->surface(), export_type);
++  const uint32_t export_type =
++      (et && *et >= '0' && *et <= '3') ? static_cast<uint32_t>(*et - '0') : 0;
++  g_cn->exported = wl_webos_foreign_export_element(
++      g_cn->foreign, owner->root_surface()->surface(), export_type);
 +  LOG(WARNING) << "cn-ndl: export type " << export_type;
 +  static const wl_webos_exported_listener kListener = {&CnAssigned};
 +  wl_webos_exported_add_listener(g_cn->exported, &kListener, nullptr);
 +  g_cn->connection->Flush();
-+  LOG(WARNING) << "cn-ndl: exporting video window from the browser window surface";
++  LOG(WARNING)
++      << "cn-ndl: exporting video window from the browser window surface";
 +}
 +
-+void CnSetGeometry(const gfx::Rect& dst_window_px) {
-+  if (!g_cn || !g_cn->exported || g_cn->fd < 0) {
-+    return;
-+  }
-+  for (;;) {  // VSIZE messages from the launcher (one per new stream); never block
-+    uint32_t m[4];
-+    if (recv(g_cn->fd, m, sizeof(m), MSG_DONTWAIT | MSG_PEEK) < static_cast<ssize_t>(sizeof(m))) {
++// VSIZE messages from the launcher (one per new stream): the size and the token
++// of the video that has the decoder now. Never blocks.
++void CnReadLauncher() {
++  for (;;) {
++    struct {
++      uint32_t type, len, width, height;
++      uint64_t token[2];
++    } m;
++    static_assert(sizeof(m) == 32);
++    if (recv(g_cn->fd, &m, sizeof(m), MSG_DONTWAIT | MSG_PEEK) <
++        static_cast<ssize_t>(sizeof(m))) {
 +      break;
 +    }
-+    recv(g_cn->fd, m, sizeof(m), MSG_DONTWAIT);
-+    if (m[0] == kCnVideoSize && m[1] == 8) {
-+      g_cn->video_size = gfx::Size(static_cast<int>(m[2]), static_cast<int>(m[3]));
++    recv(g_cn->fd, &m, sizeof(m), MSG_DONTWAIT);
++    if (m.type == kCnVideoSize && m.len == 24) {
++      g_cn->video_size =
++          gfx::Size(static_cast<int>(m.width), static_cast<int>(m.height));
++      g_cn->owner_high = m.token[0];
++      g_cn->owner_low = m.token[1];
 +    }
 +  }
-+  static const double scale = getenv("CN_SCREEN_SCALE") ? strtod(getenv("CN_SCREEN_SCALE"), nullptr) : 1.0;
-+  const gfx::Rect dst(static_cast<int>(dst_window_px.x() * scale), static_cast<int>(dst_window_px.y() * scale),
++}
++
++// chromium-native (patch 0025): the box of a video that fills the screen can
++// stick out of it by a pixel or two: a 1281 CSS px wide player is centered at
++// -0.5, and the box is rounded outwards. LG's window manager gives the place to
++// the video hardware as it is, and that may show no picture then. Cuts such a
++// rounding rest off, for each side by itself. A video that is scrolled partly
++// off the screen keeps its box: cutting that one would squeeze the picture.
++gfx::Rect CnCutRounding(const gfx::Rect& box, const gfx::Size& screen) {
++  constexpr int kRest = 4;
++  int left = box.x(), top = box.y(), right = box.right(), bottom = box.bottom();
++  if (left < 0 && left >= -kRest) {
++    left = 0;
++  }
++  if (top < 0 && top >= -kRest) {
++    top = 0;
++  }
++  if (right > screen.width() && right <= screen.width() + kRest) {
++    right = screen.width();
++  }
++  if (bottom > screen.height() && bottom <= screen.height() + kRest) {
++    bottom = screen.height();
++  }
++  return right > left && bottom > top
++             ? gfx::Rect(left, top, right - left, bottom - top)
++             : box;
++}
++
++void CnPlaceVideo(const gfx::Rect& box) {
++  if (box.IsEmpty()) {
++    return;
++  }
++  static const double scale = getenv("CN_SCREEN_SCALE")
++                                  ? strtod(getenv("CN_SCREEN_SCALE"), nullptr)
++                                  : 1.0;
++  const gfx::Rect dst_window_px =
++      CnCutRounding(box, gfx::Size(static_cast<int>(1920 / scale),
++                                   static_cast<int>(1080 / scale)));
++  const gfx::Rect dst(static_cast<int>(dst_window_px.x() * scale),
++                      static_cast<int>(dst_window_px.y() * scale),
 +                      static_cast<int>(dst_window_px.width() * scale),
 +                      static_cast<int>(dst_window_px.height() * scale));
-+  const gfx::Size src = g_cn->video_size.IsEmpty() ? dst.size() : g_cn->video_size;
++  const gfx::Size src =
++      g_cn->video_size.IsEmpty() ? dst.size() : g_cn->video_size;
 +  if (dst == g_cn->last_dst && src == g_cn->last_src) {
 +    return;
 +  }
 +  g_cn->last_dst = dst;
 +  g_cn->last_src = src;
-+  wl_region* source_region = wl_compositor_create_region(g_cn->connection->compositor());
++  wl_region* source_region =
++      wl_compositor_create_region(g_cn->connection->compositor());
 +  wl_region_add(source_region, 0, 0, src.width(), src.height());
-+  wl_region* dest_region = wl_compositor_create_region(g_cn->connection->compositor());
++  wl_region* dest_region =
++      wl_compositor_create_region(g_cn->connection->compositor());
 +  wl_region_add(dest_region, dst.x(), dst.y(), dst.width(), dst.height());
-+  wl_webos_exported_set_exported_window(g_cn->exported, source_region, dest_region);
++  wl_webos_exported_set_exported_window(g_cn->exported, source_region,
++                                        dest_region);
 +  wl_region_destroy(dest_region);
 +  wl_region_destroy(source_region);
-+  if (!g_cn->unmuted && CnSetPropertyOk()) {
-+    wl_webos_exported_set_property(g_cn->exported, "mute", "off");
-+    g_cn->unmuted = true;
-+  }
 +  g_cn->connection->Flush();
-+  // the launcher also tells LG's pipeline (NDL_DirectVideoSetArea) where the picture goes; window pixels like viz
-+  struct {
-+    uint32_t type, len;
-+    uint64_t token[2];
-+    int32_t x, y, w, h;
-+  } m = {5, 32, {0, 0}, dst_window_px.x(), dst_window_px.y(), dst_window_px.width(), dst_window_px.height()};
-+  if (send(g_cn->fd, &m, sizeof(m), MSG_DONTWAIT | MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(m))) {
++  // The launcher also tells LG's pipeline (NDL_DirectVideoSetArea) where the
++  // picture goes.
++  if (!CnSendVideoBox(g_cn->fd, 0, 0, dst_window_px, MSG_DONTWAIT)) {
 +    LOG(WARNING) << "cn-ndl: geometry to launcher failed";
 +  }
-+  LOG(WARNING) << "cn-ndl: video plane src " << src.ToString() << " -> " << dst.ToString();
++  LOG(WARNING) << "cn-ndl: video plane src " << src.ToString() << " -> "
++               << dst.ToString();
++}
++
++// chromium-native (patch 0025): a page may draw a new video's box before the
++// launcher has opened its stream, and then draw nothing more. The launcher's
++// message has to be found without a new frame then.
++void CnLookAgain() {
++  CnReadLauncher();
++  CnPlaceVideo(g_cn->boxes.Get(g_cn->owner_high, g_cn->owner_low));
++  if (--g_cn->looks_left > 0) {
++    g_cn->task_runner->PostDelayedTask(FROM_HERE, base::BindOnce(&CnLookAgain),
++                                       base::Milliseconds(250));
++  }
++}
++
++void CnSetGeometry(uint64_t token_high,
++                   uint64_t token_low,
++                   const gfx::Rect& box) {
++  if (!g_cn || !g_cn->exported || g_cn->fd < 0) {
++    return;
++  }
++  CnReadLauncher();
++  g_cn->boxes.Set(token_high, token_low, box);
++  if ((!g_cn->owner_high && !g_cn->owner_low) ||
++      (token_high == g_cn->owner_high && token_low == g_cn->owner_low)) {
++    CnPlaceVideo(box);
++    return;
++  }
++  // The box of a video that does not have the decoder (yet): the picture stays
++  // with the one that has it.
++  CnPlaceVideo(g_cn->boxes.Get(g_cn->owner_high, g_cn->owner_low));
++  if (g_cn->looks_left <= 0) {
++    g_cn->task_runner->PostDelayedTask(FROM_HERE, base::BindOnce(&CnLookAgain),
++                                       base::Milliseconds(250));
++  }
++  g_cn->looks_left = 40;
++}
++
++// chromium-native (patch 0025): webOS 4 has no exported video window. There the
++// launcher places LG's picture itself and only needs the rect: without it the
++// picture fills the screen behind the page, and a video inside a page shows the
++// part that happens to lie under its box. The launcher picks the box of the
++// video it plays by the token. Called on viz's thread only.
++void CnSendGeometry(uint64_t token_high,
++                    uint64_t token_low,
++                    const gfx::Rect& r) {
++  static int fd = -1;
++  static CnBoxes sent;
++  if (!sent.Set(token_high, token_low, r)) {
++    return;
++  }
++  if (fd < 0) {
++    fd = CnConnectLauncher();
++    if (fd < 0) {
++      sent = CnBoxes();
++      return;
++    }
++  }
++  if (!CnSendVideoBox(fd, token_high, token_low, r, 0)) {
++    PLOG(ERROR) << "cn-ndl: video position to launcher";
++    close(fd);
++    fd = -1;
++    sent = CnBoxes();
++  }
 +}
 +}  // namespace
 +
 +}  // namespace ui
 +
-+// chromium-native (patch 0023): called by viz (DirectRenderer, GPU thread) for each frame with a video hole.
-+extern "C" void cn_video_hole_geometry(int x, int y, int w, int h) {
++// chromium-native (patch 0023): called by viz (DirectRenderer, GPU thread) for
++// each frame with a video hole.
++extern "C" void cn_video_hole_geometry(uint64_t token_high,
++                                       uint64_t token_low,
++                                       int x,
++                                       int y,
++                                       int w,
++                                       int h) {
++  if (ui::CnHwVideo() && ui::CnOldNdlApi()) {
++    ui::CnSendGeometry(token_high, token_low, gfx::Rect(x, y, w, h));
++    return;
++  }
 +  if (!ui::g_cn_ready.load(std::memory_order_acquire)) {
 +    return;
 +  }
-+  ui::g_cn->task_runner->PostTask(FROM_HERE, base::BindOnce(&ui::CnSetGeometry, gfx::Rect(x, y, w, h)));
++  ui::g_cn->task_runner->PostTask(
++      FROM_HERE, base::BindOnce(&ui::CnSetGeometry, token_high, token_low,
++                                gfx::Rect(x, y, w, h)));
 +}
-+
-+namespace ui {
-+
- namespace {
  
- constexpr uint32_t kMaxWlShellVersion = 1;
-@@ -133,6 +315,16 @@ bool WaylandExtensionsWebosImpl::Bind(wl_registry* registry,
+ namespace ui {
+ 
+@@ -132,6 +534,16 @@ bool WaylandExtensionsWebosImpl::Bind(wl_registry* registry,
      input_manager_ = std::make_unique<WebosInputManagerWrapper>(
          input_manager.release(), connection_);
    }
-+  // chromium-native (patch 0023): hardware video export (see CnVideoExport above).
-+  if (!g_cn && CnHwVideo() && strcmp(interface, "wl_webos_foreign") == 0) {
++      strcmp(interface, "wl_webos_foreign") == 0) {
 +    g_cn = new CnVideoExport();
 +    g_cn->connection = connection_;
 +    g_cn->foreign = static_cast<wl_webos_foreign*>(
 +        wl_registry_bind(registry, name, &wl_webos_foreign_interface, 1));
 +    g_cn->task_runner = base::SingleThreadTaskRunner::GetCurrentDefault();
-+    g_cn->task_runner->PostDelayedTask(FROM_HERE, base::BindOnce(&CnMaybeExport), base::Milliseconds(500));
++    g_cn->task_runner->PostDelayedTask(
++        FROM_HERE, base::BindOnce(&CnMaybeExport), base::Milliseconds(500));
 +    LOG(WARNING) << "cn-ndl: bound wl_webos_foreign";
 +  }
- #if defined(USE_NEVA_MEDIA) && defined(USE_GAV)
-   if (strcmp(interface, "wl_webos_foreign") == 0) {
-     wl::Object<struct wl_webos_foreign> webos_foreign =
+ 
+   return false;
+ }
 diff --git a/src/ui/ozone/platform/wayland/host/wayland_surface.cc b/src/ui/ozone/platform/wayland/host/wayland_surface.cc
-index 0efd9ed75..8567e613c 100644
 --- a/src/ui/ozone/platform/wayland/host/wayland_surface.cc
 +++ b/src/ui/ozone/platform/wayland/host/wayland_surface.cc
-@@ -4,6 +4,8 @@
- 
- #include "ui/ozone/platform/wayland/host/wayland_surface.h"
- 
-+#include <cstdlib>  // chromium-native (patch 0023): getenv
-+
- #include <alpha-compositing-unstable-v1-client-protocol.h>
- #include <content-type-v1-client-protocol.h>
- #include <fractional-scale-v1-client-protocol.h>
-@@ -315,6 +317,13 @@ void WaylandSurface::set_surface_buffer_scale(float scale) {
+@@ -316,6 +316,15 @@ void WaylandSurface::set_surface_buffer_scale(float scale) {
  
  void WaylandSurface::set_opaque_region(
      std::optional<std::vector<gfx::Rect>> region_px) {
-+  // chromium-native (patch 0023): with hardware video the TV shows its video plane through the transparent hole in
-+  // our window. An opaque region (Chrome marks the whole browser window opaque) makes LSM hide that plane: audio
-+  // played, picture stayed black. The region is only an optimisation hint, so send none at all.
-+  static const bool cn_hw_video = getenv("CN_MEDIA_SOCK") && *getenv("CN_MEDIA_SOCK");
++  // chromium-native (patch 0023): with hardware video the TV shows its video
++  // plane through the transparent hole in our window. An opaque region (Chrome
++  // marks the whole browser window opaque) makes LSM hide that plane. The
++  // region is only an optimisation hint, so send none at all.
++  static const bool cn_hw_video =
++      getenv("CN_MEDIA_SOCK") && *getenv("CN_MEDIA_SOCK");
 +  if (cn_hw_video) {
 +    region_px = std::nullopt;
 +  }

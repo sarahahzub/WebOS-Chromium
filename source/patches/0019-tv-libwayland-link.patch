@@ -7,10 +7,9 @@
 # libwayland-egl is not linked by name, because its file name differs between TV models and some have none:
 # cn_wayland_egl.c finds wl_egl_window_* at first use.
 diff --git a/src/third_party/wayland/BUILD.gn b/src/third_party/wayland/BUILD.gn
-index 940313c5e..4c47cfae8 100644
 --- a/src/third_party/wayland/BUILD.gn
 +++ b/src/third_party/wayland/BUILD.gn
-@@ -149,25 +149,39 @@ if (!use_system_libwayland) {
+@@ -202,27 +202,45 @@ if (!use_system_libwayland) {
      public_configs = [ ":wayland_config" ]
    }
  
@@ -32,9 +31,12 @@ index 940313c5e..4c47cfae8 100644
 -      "//build/config/linux/libffi",
 -    ]
 -
+-    public_deps = [ ":wayland_version_header" ]
+-
 -    public_configs = [ ":wayland_config" ]
 +  if (use_tv_libwayland && current_toolchain == default_toolchain) {
-+    # chromium-native (patch 0019): the TV's libwayland-client.so, Chromium's headers.
++    # chromium-native (patch 0019): the TV's libwayland-client.so, Chromium's
++    # headers.
 +    config("wayland_client_tv_link") {
 +      libs = [ "wayland-client" ]
 +    }
@@ -43,7 +45,10 @@ index 940313c5e..4c47cfae8 100644
 +        ":wayland_config",
 +        ":wayland_client_tv_link",
 +      ]
-+      public_deps = [ ":wayland_client_protocol" ]
++      public_deps = [
++        ":wayland_client_protocol",
++        ":wayland_version_header",
++      ]
 +    }
 +  } else {
 +    source_set("wayland_client") {
@@ -64,12 +69,14 @@ index 940313c5e..4c47cfae8 100644
 +        "//build/config/linux/libffi",
 +      ]
 +
++      public_deps = [ ":wayland_version_header" ]
++
 +      public_configs = [ ":wayland_config" ]
 +    }
    }
  
    # TODO(crbug.com/362674381) Convert to testonly.
-@@ -193,48 +207,76 @@ if (!use_system_libwayland) {
+@@ -250,53 +268,87 @@ if (!use_system_libwayland) {
      public_configs = [ ":wayland_config" ]
    }
  
@@ -92,18 +99,22 @@ index 940313c5e..4c47cfae8 100644
 -      "//build/config/compiler:no_chromium_code",
 -    ]
 -
+-    public_deps = [ ":wayland_version_header" ]
+-
 -    public_configs = [ ":wayland_config" ]
 +  if (use_tv_libwayland && current_toolchain == default_toolchain) {
-+    # chromium-native (patch 0019): the TV's own wl_egl_window functions, found at run time (cn_wayland_egl.c).
-+    # The library that has them is named differently across LG TVs (libwayland-egl.so.1, .so, .so.0, or only the
-+    # Mali driver), so Chrome must not need one fixed file name to start.
++    # chromium-native (patch 0019): the TV's own wl_egl_window functions, found
++    # at run time (cn_wayland_egl.c).
 +    source_set("wayland_egl") {
 +      sources = [ "cn_wayland_egl.c" ]
 +      libs = [ "dl" ]
 +      configs -= [ "//build/config/compiler:chromium_code" ]
 +      configs += [ "//build/config/compiler:no_chromium_code" ]
 +      public_configs = [ ":wayland_config" ]
-+      public_deps = [ ":wayland_client_protocol" ]
++      public_deps = [
++        ":wayland_client_protocol",
++        ":wayland_version_header",
++      ]
 +    }
 +  } else {
 +    source_set("wayland_egl") {
@@ -125,6 +136,8 @@ index 940313c5e..4c47cfae8 100644
 +        "//build/config/compiler:no_chromium_code",
 +      ]
 +
++      public_deps = [ ":wayland_version_header" ]
++
 +      public_configs = [ ":wayland_config" ]
 +    }
    }
@@ -140,7 +153,10 @@ index 940313c5e..4c47cfae8 100644
 -      "src/cursor/xcursor.h",
 -    ]
 -
--    deps = [ ":wayland_client_protocol" ]
+-    deps = [
+-      ":wayland_client_protocol",
+-      ":wayland_version_header",
+-    ]
 -
 -    configs -= [ "//build/config/compiler:chromium_code" ]
 -    configs += [
@@ -150,7 +166,8 @@ index 940313c5e..4c47cfae8 100644
 -      ":wayland_config",
 -    ]
 +  if (use_tv_libwayland && current_toolchain == default_toolchain) {
-+    # chromium-native (patch 0019): the TV's libwayland-cursor.so, Chromium's headers.
++    # chromium-native (patch 0019): the TV's libwayland-cursor.so, Chromium's
++    # headers.
 +    config("wayland_cursor_tv_link") {
 +      libs = [ "wayland-cursor" ]
 +    }
@@ -159,7 +176,10 @@ index 940313c5e..4c47cfae8 100644
 +        ":wayland_config",
 +        ":wayland_cursor_tv_link",
 +      ]
-+      public_deps = [ ":wayland_client_protocol" ]
++      public_deps = [
++        ":wayland_client_protocol",
++        ":wayland_version_header",
++      ]
 +    }
 +  } else {
 +    source_set("wayland_cursor") {
@@ -173,7 +193,10 @@ index 940313c5e..4c47cfae8 100644
 +        "src/cursor/xcursor.h",
 +      ]
 +
-+      deps = [ ":wayland_client_protocol" ]
++      deps = [
++        ":wayland_client_protocol",
++        ":wayland_version_header",
++      ]
 +
 +      configs -= [ "//build/config/compiler:chromium_code" ]
 +      configs += [
@@ -186,35 +209,21 @@ index 940313c5e..4c47cfae8 100644
    }
  } else {
    # use_system_libwayland
-diff --git a/src/third_party/wayland/features.gni b/src/third_party/wayland/features.gni
-index 6a20f869e..9842bef53 100644
---- a/src/third_party/wayland/features.gni
-+++ b/src/third_party/wayland/features.gni
-@@ -6,4 +6,9 @@ declare_args() {
-   # Controls whether the build should use the version of Wayland
-   # library shipped with the system or Chromium third_party.
-   use_system_libwayland = false
-+
-+  # chromium-native (webOS TV, patch 0019): compile against Chromium's own (newer) wayland headers, but link the
-+  # target against the TV's libwayland-client/-egl/-cursor .so instead of building libwayland in. The TV's EGL
-+  # driver uses the TV's libwayland; two copies on one wl_display crash. Host tools keep the bundled copy.
-+  use_tv_libwayland = false
- }
 diff --git a/src/third_party/wayland/cn_wayland_egl.c b/src/third_party/wayland/cn_wayland_egl.c
 new file mode 100644
-index 0000000..278b9c997
 --- /dev/null
 +++ b/src/third_party/wayland/cn_wayland_egl.c
-@@ -0,0 +1,85 @@
-+// chromium-native (patch 0019): wl_egl_window_* from the TV, found at first use.
-+//
-+// Chrome links the TV's libwayland-client (one libwayland per wl_display, see BUILD.gn), and used to link
-+// libwayland-egl.so.1 the same way. Not every LG TV has a file of that name: an LG C1 (webOS 6.5.3) refused to
-+// load chrome at all ("libwayland-egl.so.1: cannot open shared object file", splash then nothing). In webosbrew's
-+// firmware data webOS 5+ models have libwayland-egl.so.1, webOS 3/4 only libwayland-egl.so.0 and .so, and on ARM
-+// Mali TVs the functions are part of the GPU driver itself (libwayland-egl only depends on libmali). The functions
-+// must come from the TV's GPU driver stack either way, because its EGL reads the wl_egl_window they create. So,
-+// like SDL does, look them up at run time in the libraries that can have them, in this order.
+@@ -0,0 +1,101 @@
++// Copyright 2026 The WebOS Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// chromium-native (patch 0019): wl_egl_window_* from the TV, looked up at first
++// use, as SDL does. The functions must come from the TV's GPU driver stack,
++// because its EGL reads the wl_egl_window they create, but the library that has
++// them differs: libwayland-egl.so.1 on most webOS 5 and newer TVs,
++// libwayland-egl.so.0 on webOS 3 and 4, the driver itself (libmali) on some
++// Mali TVs.
 +#include <dlfcn.h>
 +#include <pthread.h>
 +#include <stddef.h>
@@ -223,7 +232,9 @@ index 0000000..278b9c997
 +struct wl_surface;
 +struct wl_egl_window;
 +
-+#define CN_HIDDEN __attribute__((visibility("hidden")))  // never interpose the TV driver's own calls
++#define CN_HIDDEN \
++  __attribute__(( \
++      visibility("hidden")))  // never interpose the TV driver's own calls
 +
 +static struct wl_egl_window* (*cn_create)(struct wl_surface*, int, int);
 +static void (*cn_destroy)(struct wl_egl_window*);
@@ -232,10 +243,12 @@ index 0000000..278b9c997
 +static pthread_once_t cn_once = PTHREAD_ONCE_INIT;
 +
 +static void cn_load(void) {
-+  // libEGL.so.1 is the TV's EGL (Chrome's own ANGLE copy is libEGL.so, deliberately not in this list).
++  // libEGL.so.1 is the TV's EGL (Chrome's own ANGLE copy is libEGL.so,
++  // deliberately not in this list).
 +  static const char* const kLibs[] = {
-+      "libwayland-egl.so.1", "libwayland-egl.so", "libwayland-egl.so.0", "libEGL.so.1",
-+      "libmali.so.0",        "libmali.so.1",      "libmali.so",
++      "libwayland-egl.so.1", "libwayland-egl.so", "libwayland-egl.so.0",
++      "libEGL.so.1",         "libmali.so.0",      "libmali.so.1",
++      "libmali.so",
 +  };
 +  for (size_t i = 0; i < sizeof(kLibs) / sizeof(kLibs[0]); i++) {
 +    void* h = dlopen(kLibs[i], RTLD_NOW | RTLD_LOCAL);
@@ -252,14 +265,19 @@ index 0000000..278b9c997
 +    *(void**)&cn_create = create;
 +    *(void**)&cn_destroy = destroy;
 +    *(void**)&cn_resize = resize;
-+    *(void**)&cn_get_attached_size = dlsym(h, "wl_egl_window_get_attached_size");
++    *(void**)&cn_get_attached_size =
++        dlsym(h, "wl_egl_window_get_attached_size");
 +    fprintf(stderr, "cn: wl_egl_window from %s\n", kLibs[i]);
 +    return;  // keep h open for the life of the process
 +  }
-+  fprintf(stderr, "cn: no library on this TV has wl_egl_window_create; GPU drawing is unavailable\n");
++  fprintf(stderr,
++          "cn: no library on this TV has wl_egl_window_create; GPU drawing is "
++          "unavailable\n");
 +}
 +
-+CN_HIDDEN struct wl_egl_window* wl_egl_window_create(struct wl_surface* surface, int width, int height) {
++CN_HIDDEN struct wl_egl_window* wl_egl_window_create(struct wl_surface* surface,
++                                                     int width,
++                                                     int height) {
 +  pthread_once(&cn_once, cn_load);
 +  return cn_create ? cn_create(surface, width, height) : NULL;
 +}
@@ -271,14 +289,20 @@ index 0000000..278b9c997
 +  }
 +}
 +
-+CN_HIDDEN void wl_egl_window_resize(struct wl_egl_window* window, int width, int height, int dx, int dy) {
++CN_HIDDEN void wl_egl_window_resize(struct wl_egl_window* window,
++                                    int width,
++                                    int height,
++                                    int dx,
++                                    int dy) {
 +  pthread_once(&cn_once, cn_load);
 +  if (cn_resize && window) {
 +    cn_resize(window, width, height, dx, dy);
 +  }
 +}
 +
-+CN_HIDDEN void wl_egl_window_get_attached_size(struct wl_egl_window* window, int* width, int* height) {
++CN_HIDDEN void wl_egl_window_get_attached_size(struct wl_egl_window* window,
++                                               int* width,
++                                               int* height) {
 +  pthread_once(&cn_once, cn_load);
 +  if (cn_get_attached_size && window) {
 +    cn_get_attached_size(window, width, height);
@@ -291,3 +315,18 @@ index 0000000..278b9c997
 +    }
 +  }
 +}
+diff --git a/src/third_party/wayland/features.gni b/src/third_party/wayland/features.gni
+--- a/src/third_party/wayland/features.gni
++++ b/src/third_party/wayland/features.gni
+@@ -6,4 +6,11 @@ declare_args() {
+   # Controls whether the build should use the version of Wayland
+   # library shipped with the system or Chromium third_party.
+   use_system_libwayland = false
++
++  # chromium-native (webOS TV, patch 0019): compile against Chromium's own
++  # (newer) wayland headers, but link the target against the TV's
++  # libwayland-client/-egl/-cursor .so instead of building libwayland in. The
++  # TV's EGL driver uses the TV's libwayland; two copies on one wl_display
++  # crash. Host tools keep the bundled copy.
++  use_tv_libwayland = false
+ }

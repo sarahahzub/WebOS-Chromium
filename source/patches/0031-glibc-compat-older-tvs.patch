@@ -6,19 +6,22 @@
 #   cn_glibc_compat the stubs use wl_proxy_marshal and wl_proxy_destroy, which every libwayland since 1.10 has.
 diff --git a/src/build/config/cn_compat.gni b/src/build/config/cn_compat.gni
 new file mode 100644
-index 0000000..8c1a425
 --- /dev/null
 +++ b/src/build/config/cn_compat.gni
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,12 @@
++# Copyright 2026 The WebOS Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
 +# chromium-native (patch 0031): build of the browser for older LG TVs.
 +declare_args() {
-+  # The "compat" build for webOS 5-8 (glibc 2.28-2.31, libwayland 1.10-1.19). It is linked against a glibc 2.28
-+  # sysroot (container/build-sysroot-compat.sh), and Wayland protocol code is generated for the libwayland API
-+  # before 1.20, which every libwayland since 1.10 provides. The result also runs on newer TVs.
++  # The build for webOS 4.4 and newer: it is linked against a glibc 2.24 sysroot
++  # (container/build-sysroot-compat.sh), and Wayland protocol code is generated
++  # for the libwayland API before 1.20, which every libwayland since 1.10
++  # provides. The result also runs on newer TVs.
 +  cn_glibc_compat = false
 +}
 diff --git a/src/build/config/compiler/BUILD.gn b/src/build/config/compiler/BUILD.gn
-index 4317238..d950720 100644
 --- a/src/build/config/compiler/BUILD.gn
 +++ b/src/build/config/compiler/BUILD.gn
 @@ -10,6 +10,7 @@ import("//build/config/cast.gni")
@@ -29,11 +32,11 @@ index 4317238..d950720 100644
  import("//build/config/compiler/compiler.gni")
  import("//build/config/compiler_cpu_abi.gn")
  import("//build/config/coverage/coverage.gni")
-@@ -332,6 +333,14 @@ config("compiler") {
+@@ -349,6 +350,14 @@ config("compiler") {
    defines = []
    configs = []
  
-+  # chromium-native (patch 0031): the compat build links against glibc 2.28,
++  # chromium-native (patch 0031): the compat build links against glibc 2.24,
 +  # but the other TV libraries in the sysroot (webOS 10) were built against a
 +  # newer glibc. Their own undefined references don't matter: on an older TV
 +  # its own, older libraries are loaded.
@@ -45,7 +48,6 @@ index 4317238..d950720 100644
    # categories here, add it to the associated file to keep this shared config
    # smaller.
 diff --git a/src/third_party/wayland/BUILD.gn b/src/third_party/wayland/BUILD.gn
-index 4c47cfa..8174a4b 100644
 --- a/src/third_party/wayland/BUILD.gn
 +++ b/src/third_party/wayland/BUILD.gn
 @@ -1,6 +1,7 @@
@@ -55,8 +57,8 @@ index 4c47cfa..8174a4b 100644
 +import("//build/config/cn_compat.gni")
  import("//build/config/linux/pkg_config.gni")
  import("//build/config/sysroot.gni")
- import("//third_party/wayland/features.gni")
-@@ -329,6 +330,13 @@ config("wayland_scanner_config") {
+ import("//neva/neva.gni")
+@@ -410,6 +411,13 @@ config("wayland_scanner_config") {
    ]
  
    include_dirs = [ "include/" ]
@@ -71,15 +73,14 @@ index 4c47cfa..8174a4b 100644
  
  executable("wayland_scanner") {
 diff --git a/src/third_party/wayland/src/src/scanner.c b/src/third_party/wayland/src/src/scanner.c
-index 1b71e60..f80f2d6 100644
 --- a/src/third_party/wayland/src/src/scanner.c
 +++ b/src/third_party/wayland/src/src/scanner.c
-@@ -1271,6 +1271,54 @@ emit_stubs(struct wl_list *message_list, struct interface *interface)
+@@ -1285,6 +1285,54 @@ emit_stubs(struct wl_list *message_list, struct interface *interface)
  
  		printf(")\n"
  		       "{\n");
 +#ifdef CN_SCANNER_PRE_1_20
-+		/* chromium-native: the request stubs of libwayland 1.19's scanner,
++		/* chromium-native (patch 0031): the request stubs of libwayland 1.19's scanner,
 +		 * for clients that must run with libwayland older than 1.20 (no
 +		 * wl_proxy_marshal_flags). New objects get the parent's version, as
 +		 * with wl_proxy_marshal_flags. */

@@ -1,57 +1,250 @@
 # why: Makes the LG remote and LG's on-screen keyboard work with Chrome's own UI.
-# - Arrows move focus between the page, the toolbar and the tabs (in the omnibox only while all its text is
-#   selected). Back (evdev 412) is Escape; Back on a page focuses the toolbar, because pages like YouTube keep the
-#   arrows. No key handling while a menu is open.
-# - chrome:// pages such as the New Tab page are shadow DOM, which Blink's spatial navigation does not enter, so
-#   there the arrows run a small spatial navigation script in an isolated world.
-# - LG's keyboard opens only on OK on a focused text field or on a pointer press, not on focus, and the text model
-#   is deactivated when no text field has focus.
-diff --git a/src/chrome/browser/ui/views/frame/browser_view.cc b/src/chrome/browser/ui/views/frame/browser_view.cc
-index 4a2d263..02274ac 100644
---- a/src/chrome/browser/ui/views/frame/browser_view.cc
-+++ b/src/chrome/browser/ui/views/frame/browser_view.cc
-@@ -10,6 +10,7 @@
- #include <memory>
+# - Arrows move the focus between the page, the toolbar, bars below it and the tabs. Up from the page always ends in the
+#   toolbar, the address bar is the last resort. In a text field Left and Right move the caret until it reaches the end.
+# - Bubbles and dialogs ("Bookmark added", the profile menu, permission prompts) are windows of their own, where views
+#   moves the focus only with Tab: there Up and Left go back, Down and Right forward. Open menus and web contents in a
+#   bubble keep their keys.
+# - Down from the toolbar on one of Chrome's own pages selects its first control. After that the arrows belong to the page.
+# - LG's keyboard opens on OK on a focused text field or on a pointer press, not on focus, in every window (extension popups
+#   too). Enter goes to the field while the keyboard is shown, and right after Up or Down (picking a suggestion).
+# - Back goes to the page first (YouTube on TV uses it), closes a dialog open in one of Chrome's own pages, or goes back in
+#   history. On a tab's first page it shows "Press Back again to exit", and a second Back within 3 s closes the app. On a
+#   New Tab page with an empty address bar the first Back counts as well.
+# - Exit, and Chrome quitting in any other way, ask the launcher (bin/run) to end the app: Chrome's own exit leaves a black
+#   window on the TV.
+diff --git a/src/chrome/browser/lifetime/application_lifetime_desktop.cc b/src/chrome/browser/lifetime/application_lifetime_desktop.cc
+--- a/src/chrome/browser/lifetime/application_lifetime_desktop.cc
++++ b/src/chrome/browser/lifetime/application_lifetime_desktop.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/lifetime/application_lifetime_desktop.h"
+ 
++#include <signal.h>
++#include <stdlib.h>
++
  #include <optional>
- #include <set>
-+#include <string_view>
- #include <utility>
  
  #include "base/auto_reset.h"
-@@ -354,6 +355,15 @@
- #include "ui/views/widget/root_view.h"
- #include "ui/views/widget/sublevel_manager.h"
- #include "ui/views/widget/widget.h"
-+#include "chrome/common/chrome_isolated_world_ids.h"
-+#include "base/strings/utf_string_conversions.h"
+@@ -13,6 +16,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/no_destructor.h"
+ #include "base/process/process.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/threading/hang_watcher.h"
+ #include "base/threading/thread_restrictions.h"
+ #include "base/time/time.h"
+@@ -495,12 +499,28 @@ void ShutdownIfNeeded() {
+   ShutdownIfNoBrowsers();
+ }
+ 
++#if defined(OS_WEBOS)
++void SignalTvLauncher(int signal) {
++  int launcher = 0;
++  const char* pid = getenv("CN_LAUNCHER_PID");
++  if (pid && base::StringToInt(pid, &launcher) && launcher > 1) {
++    kill(launcher, signal);
++  }
++}
++#endif
++
+ void OnAppExiting() {
+   static bool notified = false;
+   if (notified) {
+     return;
+   }
+   notified = true;
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0017): Chrome's own exit leaves a black window
++  // behind on the TV. The launcher stops Chrome if it is still running a few
++  // seconds from now, and webOS closes the app when the launcher ends.
++  SignalTvLauncher(SIGUSR2);
++#endif
+   HandleAppExitingForPlatform();
+ }
+ 
+diff --git a/src/chrome/browser/lifetime/application_lifetime_desktop.h b/src/chrome/browser/lifetime/application_lifetime_desktop.h
+--- a/src/chrome/browser/lifetime/application_lifetime_desktop.h
++++ b/src/chrome/browser/lifetime/application_lifetime_desktop.h
+@@ -53,6 +53,13 @@ void ShutdownIfNeeded();
+ // Begins shutdown of the application when the desktop session is ending.
+ void SessionEnding();
+ 
++#if defined(OS_WEBOS)
++// chromium-native (patch 0017): sends `signal` to the app's launcher
++// (package/launcher/cnrun.c): SIGUSR1 shows "Press Back again to exit", SIGUSR2
++// ends the app.
++void SignalTvLauncher(int signal);
++#endif
++
+ // Called once the application is exiting.
+ void OnAppExiting();
+ 
+diff --git a/src/chrome/browser/lifetime/browser_shutdown.cc b/src/chrome/browser/lifetime/browser_shutdown.cc
+--- a/src/chrome/browser/lifetime/browser_shutdown.cc
++++ b/src/chrome/browser/lifetime/browser_shutdown.cc
+@@ -47,6 +47,11 @@
+ #include "rlz/buildflags/buildflags.h"
+ #include "services/network/public/mojom/cookie_manager.mojom.h"
+ 
++#if defined(OS_WEBOS)
++#include "chrome/common/chrome_result_codes.h"
++#include "content/public/browser/browser_main_runner.h"
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+ #include "chrome/browser/first_run/upgrade_util_win.h"
+ #include "chrome/browser/win/browser_util.h"
+@@ -449,6 +454,14 @@ void ShutdownPostThreadsStop(RestartMode restart_mode) {
+     upgrade_util::RelaunchChromeBrowser(new_cl,
+                                         /*force_breakaway_from_job=*/false,
+                                         wait_for_parent);
++#elif defined(OS_WEBOS)
++    // chromium-native (patch 0017): webOS shows only the windows of the app's
++    // own processes, so the app's launcher starts the browser again when it
++    // ends with this exit code.
++    static_assert(CHROME_RESULT_CODE_NORMAL_EXIT_RELAUNCH_REQUESTED == 41,
++                  "Also change EXIT_RELAUNCH in the launcher");
++    content::BrowserMainRunner::SetOverrideResultCode(
++        CHROME_RESULT_CODE_NORMAL_EXIT_RELAUNCH_REQUESTED);
+ #else
+     upgrade_util::RelaunchChromeBrowser(new_cl);
+ #endif  // BUILDFLAG(IS_WIN)
+diff --git a/src/chrome/browser/ui/browser_command_controller.cc b/src/chrome/browser/ui/browser_command_controller.cc
+--- a/src/chrome/browser/ui/browser_command_controller.cc
++++ b/src/chrome/browser/ui/browser_command_controller.cc
+@@ -42,6 +42,7 @@
+ #include "chrome/browser/glic/public/glic_keyed_service_factory.h"
+ #include "chrome/browser/glic/public/service/glic_instance_coordinator.h"
+ #include "chrome/browser/lifetime/application_lifetime.h"
++#include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/prefs/incognito_mode_prefs.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+@@ -958,6 +959,12 @@ void BrowserCommandController::HandleCommandWithDisposition(
+     }
+ #endif
+     case IDC_EXIT:
++#if defined(OS_WEBOS)
++      // chromium-native (patch 0017): the app ends when its last window has
++      // closed, even if an extension would keep Chrome running. A page or a
++      // download can still stop this.
++      browser_shutdown::SetTryingToQuit(true);
++#endif
+       Exit();
+       break;
+ 
+diff --git a/src/chrome/browser/ui/views/frame/browser_view.cc b/src/chrome/browser/ui/views/frame/browser_view.cc
+--- a/src/chrome/browser/ui/views/frame/browser_view.cc
++++ b/src/chrome/browser/ui/views/frame/browser_view.cc
+@@ -4,7 +4,9 @@
+ 
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ 
++#include <signal.h>
+ #include <stdint.h>
++#include <stdlib.h>
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -32,11 +34,13 @@
+ #include "base/metrics/user_metrics.h"
+ #include "base/notreached.h"
+ #include "base/scoped_observation.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/trace_event/trace_event.h"
 +#include "base/values.h"
+ #include "build/build_config.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/actor/ui/actor_overlay_web_view.h"
+@@ -55,6 +59,7 @@
+ #include "chrome/browser/feature_engagement/tracker_factory.h"
+ #include "chrome/browser/glic/public/features.h"
+ #include "chrome/browser/headless/headless_mode_util.h"
++#include "chrome/browser/lifetime/application_lifetime_desktop.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+@@ -251,6 +256,7 @@
+ #include "chrome/browser/user_education/user_education_service.h"
+ #include "chrome/browser/user_education/user_education_service_factory.h"
+ #include "chrome/common/channel_info.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/url_constants.h"
+@@ -310,6 +316,7 @@
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/drop_data.h"
 +#include "content/public/common/url_constants.h"
+ #include "extensions/common/command.h"
+ #include "media/capture/capture_switches.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -322,6 +329,10 @@
+ #include "ui/base/accelerators/accelerator.h"
+ #include "ui/base/dragdrop/os_exchange_data.h"
+ #include "ui/base/hit_test.h"
 +#include "ui/base/ime/input_method.h"
 +#include "ui/base/ime/neva/input_method_neva_observer.h"
-+#include "ui/views/controls/menu/menu_controller.h"
 +#include "ui/base/ime/text_input_client.h"
 +#include "ui/base/ime/text_input_type.h"
- #include "ui/views/window/dialog_delegate.h"
- #include "ui/views/window/hit_test_utils.h"
- 
-@@ -390,6 +400,8 @@
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -356,6 +367,7 @@
+ #include "ui/views/animation/compositor_animation_runner.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/controls/button/menu_button.h"
++#include "ui/views/controls/menu/menu_controller.h"
+ #include "ui/views/controls/textfield/textfield.h"
+ #include "ui/views/controls/webview/webview.h"
+ #include "ui/views/interaction/element_tracker_views.h"
+@@ -407,8 +419,11 @@
+ #if defined(USE_AURA)
  #include "chrome/browser/ui/views/theme_profile_key.h"
  #include "ui/aura/client/window_parenting_client.h"
++#include "ui/aura/env.h"
  #include "ui/aura/window.h"
 +#include "ui/aura/window_observer.h"
-+#include "ui/events/event_handler.h"
  #include "ui/aura/window_tree_host.h"
++#include "ui/events/event_handler.h"
  #endif
  
-@@ -1102,7 +1114,267 @@ BrowserView::BrowserView(Browser* browser)
+ #if BUILDFLAG(IS_WIN)
+@@ -1121,7 +1136,521 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
    animation_controller->set_browser_view(this);
  }
  
++namespace {
++// chromium-native (patch 0017): the caret of a text field. The arrows move it,
++// except at the ends of the text and while all of it is selected.
++struct TvCaret {
++  TvCaret() = default;
++  explicit TvCaret(const views::Textfield& field) {
++    const size_t length = field.GetText().size();
++    const gfx::Range range = field.GetSelectedRange();
++    all_selected =
++        length == 0 || (range.GetMin() == 0 && range.GetMax() == length);
++    at_start = range.is_empty() && range.start() == 0;
++    at_end = range.is_empty() && range.start() == length;
++  }
++  bool all_selected = false;
++  bool at_start = false;
++  bool at_end = false;
++};
++}  // namespace
++
 +#if defined(USE_AURA)
 +namespace {
 +// chromium-native (webOS): sees key presses before views' accelerators, so the
-+// remote's arrows can leave the omnibox and move between toolbar, tabs and page.
-+class TvRemoteKeyHandler : public ui::EventHandler, public aura::WindowObserver {
++// remote's arrows can leave the omnibox and move between toolbar, tabs and
++// page.
++class TvRemoteKeyHandler : public ui::EventHandler,
++                           public aura::WindowObserver {
 + public:
 +  TvRemoteKeyHandler(BrowserView* view, aura::Window* window)
 +      : view_(view), window_(window) {
@@ -63,14 +256,6 @@ index 4a2d263..02274ac 100644
 +  void OnKeyEvent(ui::KeyEvent* event) override {
 +    if (view_->HandleTvRemoteKey(event)) {
 +      event->StopPropagation();
-+    }
-+  }
-+  // chromium-native (patch 0022): a pointer click (Magic Remote OK in pointer
-+  // mode) may open the keyboard if it lands on a text field.
-+  void OnMouseEvent(ui::MouseEvent* event) override {
-+    if (event->type() == ui::EventType::kMousePressed &&
-+        event->IsOnlyLeftMouseButton()) {
-+      ui::InputMethodNevaObserver::AllowShowOnce();
 +    }
 +  }
 +  void OnWindowDestroying(aura::Window* window) override { Detach(); }
@@ -86,108 +271,286 @@ index 4a2d263..02274ac 100644
 +  raw_ptr<BrowserView> view_;
 +  raw_ptr<aura::Window> window_;
 +};
++
++// chromium-native (patch 0017): bubbles and dialogs ("Bookmark added", the
++// profile menu, permission prompts) are widgets of their own, outside the
++// browser window's handler above, and views moves focus in them only with Tab,
++// which the remote doesn't have. Here the arrows move focus between their
++// controls: Up and Left go back, Down and Right forward. In a text field Left
++// and Right move the caret until it reaches the end. Web contents in a bubble
++// (extension popups, tab search) and open menus keep their keys. One handler
++// for all windows (aura::Env), installed with the first browser window.
++class TvDialogKeyHandler : public ui::EventHandler {
++ public:
++  // A pointer press (OK while the Magic Remote points) may open LG's keyboard
++  // if it lands on a text field, in any window: the browser's, a dialog, an
++  // extension's popup.
++  void OnMouseEvent(ui::MouseEvent* event) override {
++    if (event->type() == ui::EventType::kMousePressed &&
++        event->IsOnlyLeftMouseButton()) {
++      ui::InputMethodNevaObserver::AllowShowOnce();
++    }
++  }
++  void OnKeyEvent(ui::KeyEvent* event) override {
++    if (event->key_code() == ui::VKEY_ESCAPE && IsHeldBack(*event)) {
++      event->StopPropagation();
++      return;
++    }
++    if (event->type() != ui::EventType::kKeyPressed ||
++        (event->flags() & (ui::EF_SHIFT_DOWN | ui::EF_CONTROL_DOWN |
++                           ui::EF_ALT_DOWN | ui::EF_COMMAND_DOWN))) {
++      return;
++    }
++    const ui::KeyboardCode key = event->key_code();
++    if (key == ui::VKEY_RETURN) {
++      OnReturn(event);
++      return;
++    }
++    if (key != ui::VKEY_UP && key != ui::VKEY_DOWN && key != ui::VKEY_LEFT &&
++        key != ui::VKEY_RIGHT) {
++      return;
++    }
++    if (views::MenuController::GetActiveInstance()) {
++      return;
++    }
++    aura::Window* target = static_cast<aura::Window*>(event->target());
++    views::Widget* widget =
++        target ? views::Widget::GetWidgetForNativeView(target) : nullptr;
++    if (!widget || !widget->widget_delegate() ||
++        !widget->widget_delegate()->AsDialogDelegate()) {
++      return;  // the browser window (handled above), menus, the omnibox popup
++    }
++    views::FocusManager* fm = widget->GetFocusManager();
++    views::View* fv = fm ? fm->GetFocusedView() : nullptr;
++    if (!fv || views::IsViewClass<views::WebView>(fv)) {
++      return;
++    }
++    if (key == ui::VKEY_LEFT || key == ui::VKEY_RIGHT) {
++      if (auto* tf = views::AsViewClass<views::Textfield>(fv)) {
++        const TvCaret caret(*tf);
++        if (!caret.all_selected &&
++            !(key == ui::VKEY_LEFT ? caret.at_start : caret.at_end)) {
++          return;  // move the caret
++        }
++      }
++    }
++    fm->AdvanceFocus(/*reverse=*/key == ui::VKEY_UP || key == ui::VKEY_LEFT);
++    event->StopPropagation();
++  }
++
++ private:
++  // chromium-native (patch 0017): OK on a text field outside the browser
++  // window (an extension popup, a dialog) opens LG's keyboard, as
++  // BrowserView::HandleTvRemoteKey does in the browser window. The next OK on
++  // the same field, or Enter while our keyboard is shown, goes through.
++  void OnReturn(ui::KeyEvent* event) {
++    // A page has a window of its own inside the widget's.
++    views::Widget* widget = nullptr;
++    for (auto* window = static_cast<aura::Window*>(event->target());
++         window && !widget; window = window->parent()) {
++      widget = views::Widget::GetWidgetForNativeView(window);
++    }
++    if (!widget || BrowserView::GetBrowserViewForNativeWindow(
++                       widget->GetTopLevelWidget()->GetNativeWindow())) {
++      return;  // the browser window: BrowserView::HandleTvRemoteKey
++    }
++    ui::InputMethod* im = widget->GetInputMethod();
++    ui::TextInputClient* client = im ? im->GetTextInputClient() : nullptr;
++    if (!client || client->GetTextInputType() == ui::TEXT_INPUT_TYPE_NONE) {
++      keyboard_client_ = 0;
++      return;
++    }
++    const uintptr_t id = reinterpret_cast<uintptr_t>(client);
++    if (keyboard_client_ != id &&
++        !ui::InputMethodNevaObserver::KeyboardShown()) {
++      keyboard_client_ = id;
++      ui::InputMethodNevaObserver::AllowShowOnce();
++      im->SetVirtualKeyboardVisibilityIfEnabled(true);
++      event->StopPropagation();
++      return;
++    }
++    keyboard_client_ = 0;
++  }
++  // A held Back arrives as new presses without a release in between. Only the
++  // first one counts, or a long press goes back several pages and ends the app.
++  bool IsHeldBack(const ui::KeyEvent& event) {
++    const bool pressed = event.type() == ui::EventType::kKeyPressed;
++    const bool held = pressed && !last_back_.is_null() &&
++                      event.time_stamp() > last_back_ &&
++                      event.time_stamp() - last_back_ < base::Seconds(1);
++    last_back_ = pressed ? event.time_stamp() : base::TimeTicks();
++    return held;
++  }
++  uintptr_t keyboard_client_ = 0;
++  base::TimeTicks last_back_;  // while Back is down
++};
 +}  // namespace
 +#endif  // defined(USE_AURA)
 +
 +namespace {
-+// chromium-native (webOS, patch 0017): Blink's spatial navigation does not look
-+// into shadow DOM, and Chrome's own pages (New Tab page, settings, history) are
-+// built from it, so the remote could not reach the search box or the shortcuts.
-+// Moves focus to the nearest visible focusable element in direction `d`
-+// ("up", "down", "left", "right"), searching every open shadow root. With
-+// `edge` true it starts from the top edge of the page. Returns the focused
-+// element's tag (and id), or false if nothing lies in that direction.
-+constexpr char16_t kTvWebUiNavScript[] = uR"JS((function(d, edge) {
-+  let cur = document.activeElement;
-+  while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
-+    cur = cur.shadowRoot.activeElement;
++// chromium-native (patch 0017): the infobars (e.g. the --no-sandbox warning
++// from patch 0027) sit between the toolbar and the page. True if any is open
++// (the container's last child is its shadow).
++bool TvHasInfoBars(BrowserView* view) {
++  InfoBarContainerView* bars = view->infobar_container();
++  return bars && bars->GetVisible() && bars->children().size() > 1;
++}
++
++// chromium-native (patch 0017): Up from the page: the infobars if any are
++// open, else the toolbar. Makes sure that one of them really has the
++// selection afterwards, whatever state the window is in: views only remembers
++// the view to focus while its window doesn't count as active, and a bar may
++// have nothing to select. In full screen there is no toolbar to go to.
++void TvFocusAbovePage(BrowserView* view) {
++  if (view->IsFullscreen()) {
++    return;
 +  }
-+  if (edge || !cur || cur === document.body ||
-+      cur === document.documentElement) {
-+    cur = null;
++  views::FocusManager* const focus = view->GetFocusManager();
++  if (!focus) {
++    return;
 +  }
-+  const W = innerWidth, H = innerHeight;
-+  const o = cur ? cur.getBoundingClientRect()
-+                : {left: W / 2, right: W / 2, top: -1, bottom: -1};
++  views::View* const page = focus->GetFocusedView();
++  const auto left = [&]() {
++    return focus->GetFocusedView() && focus->GetFocusedView() != page;
++  };
++  if (TvHasInfoBars(view)) {
++    view->infobar_container()->SetPaneFocusAndFocusDefault();
++  }
++  if (!left()) {
++    view->FocusToolbar();
++  }
++  if (!left()) {
++    view->SetFocusToLocationBar(/*is_user_initiated=*/true);
++  }
++}
++
++// chromium-native (patch 0017): the remote's Back on a page that did not use
++// it: back in history; on the tab's first page (the New Tab page after start)
++// bin/run shows "Press Back again to exit" (SIGUSR1, see
++// package/launcher/cnrun.c) and a second Back within 3 s closes the app.
++void TvRemoteBack(BrowserView* view) {
++  static base::TimeTicks exit_armed;
++  BrowserWindowInterface* browser = view->browser();
++  if (chrome::CanGoBack(browser)) {
++    exit_armed = base::TimeTicks();
++    chrome::GoBack(browser, ui::mojom::WindowOpenDisposition::kCurrentTab);
++    return;
++  }
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (!exit_armed.is_null() && now - exit_armed < base::Seconds(3)) {
++    exit_armed = base::TimeTicks();
++    chrome::ExecuteCommand(browser, IDC_EXIT);
++    return;
++  }
++  exit_armed = now;
++  chrome::SignalTvLauncher(SIGUSR1);
++}
++}  // namespace
++
++namespace {
++// chromium-native (webOS, patch 0017): Down from the toolbar on one of Chrome's
++// own pages (New Tab page, settings, history): focuses the visible control
++// nearest to the middle of the page's top edge, in any open shadow root, so the
++// selection is on something at once. With a dialog open in the page only its
++// own controls count. From there on the page and Blink's search (patch 0116)
++// take the arrows.
++constexpr char16_t kTvFocusFirstScript[] =
++    uR"JS((function() {
 +  const sel = 'a[href],button,input:not([type=hidden]),select,textarea,' +
 +      '[tabindex],[role=button],[role=link],[role=menuitem],[role=tab],' +
 +      '[role=option],[contenteditable=true]';
-+  // Distance across the direction of travel: 0 when the element overlaps the
-+  // current one in that axis (a wide search box right below counts as straight
-+  // down), else the gap between them.
-+  const hgap = (r) => Math.max(0, Math.max(r.left, o.left) - Math.min(r.right, o.right));
-+  const vgap = (r) => Math.max(0, Math.max(r.top, o.top) - Math.min(r.bottom, o.bottom));
-+  const ocx = (o.left + o.right) / 2, ocy = (o.top + o.bottom) / 2;
++  let dlg = null;
++  const findDialog = (root) => {
++    for (const el of root.querySelectorAll('*')) {
++      if (el.matches('dialog[open]') && el.getBoundingClientRect().width > 0) dlg = el;
++      if (el.shadowRoot) findDialog(el.shadowRoot);
++    }
++  };
++  findDialog(document);
++  const middle = innerWidth / 2;
 +  let best = null, bestScore = 1e9;
 +  const walk = (root) => {
 +    for (const el of root.querySelectorAll('*')) {
 +      if (el.shadowRoot) walk(el.shadowRoot);
-+      if (el === cur || !el.matches(sel) || el.tabIndex < 0 || el.disabled ||
-+          el.inert) continue;
++      if (!el.matches(sel) || el.tabIndex < 0 || el.disabled || el.inert) continue;
 +      const r = el.getBoundingClientRect();
-+      if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > H ||
-+          r.right < 0 || r.left > W) continue;
-+      let main, side;
-+      if (d === 'down') {
-+        if (r.top < o.bottom - 4) continue;
-+        main = r.top - o.bottom;
-+        side = hgap(r);
-+      } else if (d === 'up') {
-+        if (r.bottom > o.top + 4) continue;
-+        main = o.top - r.bottom;
-+        side = hgap(r);
-+      } else if (d === 'right') {
-+        if (r.left < o.right - 4) continue;
-+        main = r.left - o.right;
-+        side = vgap(r);
-+      } else {
-+        if (r.right > o.left + 4) continue;
-+        main = o.left - r.right;
-+        side = vgap(r);
-+      }
++      if (r.width < 4 || r.height < 4 || r.top < -5 || r.top > 2 * innerHeight ||
++          r.right < 0 || r.left > innerWidth) continue;
 +      const cs = getComputedStyle(el);
 +      if (cs.visibility === 'hidden' || cs.display === 'none') continue;
-+      const score = Math.max(main, 0) + 2 * side +
-+          0.1 * Math.hypot((r.left + r.right) / 2 - ocx, (r.top + r.bottom) / 2 - ocy);
++      // 0 across when the control lies under the middle (a wide search box
++      // counts as straight down), else the gap to it.
++      const side = Math.max(0, r.left - middle, middle - r.right);
++      const score = Math.max(r.top + 1, 0) + 2 * side +
++          0.1 * Math.hypot((r.left + r.right) / 2 - middle, (r.top + r.bottom) / 2 + 1);
 +      if (score < bestScore) { bestScore = score; best = el; }
 +    }
 +  };
-+  walk(document);
-+  if (!best) return false;
-+  best.focus({focusVisible: true});
-+  best.scrollIntoView({block: 'nearest', inline: 'nearest'});
-+  return best.tagName + (best.id ? '#' + best.id : '');
-+}))JS";
++  // cr-dialog and cr-action-menu keep their <dialog> in a shadow root and the
++  // controls in light DOM (slotted): search from the host element.
++  const scope = dlg ? (dlg.getRootNode().host || dlg) : document;
++  walk(scope);
++  if (scope.shadowRoot) walk(scope.shadowRoot);
++  if (best) {
++    best.focus({focusVisible: true});
++    best.scrollIntoView({block: 'nearest', inline: 'nearest'});
++  }
++})())JS";
 +
 +bool IsTvWebUiPage(content::WebContents* contents) {
 +  return contents &&
 +         contents->GetLastCommittedURL().SchemeIs(content::kChromeUIScheme);
 +}
-+}  // namespace
 +
-+void BrowserView::RunTvWebUiNav(const char* direction, bool from_edge) {
-+  content::WebContents* contents = GetActiveWebContents();
-+  if (!IsTvWebUiPage(contents)) {
-+    return;
++void TvFocusFirstInWebUi(content::WebContents* contents) {
++  if (IsTvWebUiPage(contents)) {
++    contents->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++        kTvFocusFirstScript, base::DoNothing(),
++        ISOLATED_WORLD_ID_CHROME_INTERNAL);
 +  }
-+  std::u16string script = kTvWebUiNavScript;
-+  script += u"('" + base::ASCIIToUTF16(direction) + u"', " +
-+            (from_edge ? u"true" : u"false") + u")";
-+  const bool up = std::string_view(direction) == "up";
++}
++
++// chromium-native (patch 0017): the remote's Back on a chrome:// page. A dialog
++// or menu open in the page closes (as Escape would); else "back" (patch 0017).
++constexpr char16_t kTvWebUiBackScript[] =
++    uR"JS((function() {
++  let open = null;
++  const walk = (root) => {
++    for (const el of root.querySelectorAll('*')) {
++      if ((el.matches('dialog[open]') || el.matches(':popover-open')) &&
++          el.getBoundingClientRect().width > 0) open = el;
++      if (el.shadowRoot) walk(el.shadowRoot);
++    }
++  };
++  walk(document);
++  if (!open) return false;
++  if (open.matches(':popover-open')) open.hidePopover();
++  else if (open.requestClose) open.requestClose();
++  else open.close();
++  return true;
++})())JS";
++
++// True while a text field has focus (in the page or the omnibox): then the page
++// keeps its keys (the New Tab page's search box uses Up/Down for suggestions).
++bool TvFocusInTextField(views::Widget* widget) {
++  ui::InputMethod* im = widget ? widget->GetInputMethod() : nullptr;
++  ui::TextInputClient* client = im ? im->GetTextInputClient() : nullptr;
++  return client && client->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE;
++}
++
++void TvRunWebUiBack(BrowserView* view, content::WebContents* contents) {
 +  contents->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
-+      script,
++      kTvWebUiBackScript,
 +      base::BindOnce(
-+          [](base::WeakPtr<BrowserView> view, bool up, base::Value moved) {
-+            // UP above the page's first element goes to the toolbar.
-+            const bool did_move =
-+                moved.is_string() || (moved.is_bool() && moved.GetBool());
-+            if (view && up && !did_move) {
-+              view->FocusToolbar();
++          [](base::WeakPtr<BrowserView> view, base::Value closed) {
++            if (view && !(closed.is_bool() && closed.GetBool())) {
++              TvRemoteBack(view.get());
 +            }
 +          },
-+          weak_ptr_factory_.GetWeakPtr(), up),
++          view->GetAsWeakPtr()),
 +      ISOLATED_WORLD_ID_CHROME_INTERNAL);
 +}
++}  // namespace
 +
 +bool BrowserView::HandleTvRemoteKey(ui::KeyEvent* event) {
 +  if (event->type() != ui::EventType::kKeyPressed ||
@@ -200,7 +563,20 @@ index 4a2d263..02274ac 100644
 +    return false;
 +  }
 +  const ui::KeyboardCode key = event->key_code();
-+  // chromium-native (patch 0021): OK on a focused text field (page or omnibox)
++  // chromium-native (patch 0017): Up and Down (suggestion lists) and characters
++  // from a connected keyboard in a text field: the next Enter is for the field.
++  if ((key == ui::VKEY_UP || key == ui::VKEY_DOWN ||
++       event->GetCharacter() >= u' ') &&
++      GetWidget()) {
++    ui::InputMethod* aim = GetWidget()->GetInputMethod();
++    ui::TextInputClient* ac = aim ? aim->GetTextInputClient() : nullptr;
++    tv_arrow_client_ = ac && ac->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE
++                           ? reinterpret_cast<uintptr_t>(ac)
++                           : 0;
++  } else if (key != ui::VKEY_RETURN) {
++    tv_arrow_client_ = 0;
++  }
++  // chromium-native (patch 0017): OK on a focused text field (page or omnibox)
 +  // opens LG's keyboard instead of submitting. While that keyboard is open its
 +  // Enter key reaches us too: then let it through (submit) and re-arm.
 +  if (key == ui::VKEY_RETURN && GetWidget()) {
@@ -208,7 +584,13 @@ index 4a2d263..02274ac 100644
 +    ui::TextInputClient* client = im ? im->GetTextInputClient() : nullptr;
 +    if (client && client->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE) {
 +      const uintptr_t id = reinterpret_cast<uintptr_t>(client);
-+      if (tv_keyboard_client_ != id) {
++      // Enter submits while LG's keyboard is open, however it was opened (OK or
++      // a pointer click), and right after Up/Down in the field (picking a
++      // page's suggestion).
++      const bool after_arrow = tv_arrow_client_ == id;
++      tv_arrow_client_ = 0;
++      if (tv_keyboard_client_ != id && !after_arrow &&
++          !ui::InputMethodNevaObserver::KeyboardShown()) {
 +        tv_keyboard_client_ = id;
 +        ui::InputMethodNevaObserver::AllowShowOnce();
 +        im->SetVirtualKeyboardVisibilityIfEnabled(true);
@@ -235,29 +617,53 @@ index 4a2d263..02274ac 100644
 +  views::View* tabs = horizontal_tab_strip_region_view_.get();
 +  const bool in_tabs = tabs && tabs->GetVisible() && tabs->Contains(fv);
 +  const bool in_toolbar = toolbar_ && toolbar_->Contains(fv);
++  // chromium-native (patch 0017): infobars sit between the toolbar and the
++  // page. Up and Down first move between buttons stacked in a bar (the
++  // --no-sandbox bar, patch 0027), then Up goes to the toolbar, Down and Back
++  // to the page; Left/Right and OK stay with the bar's buttons. The
++  // container's last child is its shadow.
++  InfoBarContainerView* bars = infobar_container_.get();
++  const bool has_bars = TvHasInfoBars(this);
++  if (has_bars && bars->Contains(fv)) {
++    if (key == ui::VKEY_UP || key == ui::VKEY_DOWN) {
++      const bool up = key == ui::VKEY_UP;
++      views::View* next = fm->GetNextFocusableView(fv, GetWidget(), up,
++                                                   /*dont_loop=*/true);
++      if (next && bars->Contains(next)) {
++        const gfx::Rect a = fv->GetBoundsInScreen();
++        const gfx::Rect b = next->GetBoundsInScreen();
++        if (up ? b.bottom() <= a.y() : b.y() >= a.bottom()) {
++          next->RequestFocus();
++          return true;
++        }
++      }
++    }
++    if (key == ui::VKEY_UP) {
++      FocusToolbar();
++      return true;
++    }
++    if (key == ui::VKEY_DOWN || key == ui::VKEY_ESCAPE) {
++      if (views::View* p = GetActiveContentsWebView()) {
++        p->RequestFocus();
++      }
++      return true;
++    }
++    return false;
++  }
 +  if (!in_tabs && !in_toolbar) {
 +    return false;  // the page, menus and dialogs handle their own keys
 +  }
 +  // In a text field (the omnibox) the arrows stay with the text while the user
 +  // edits; with all text selected (just focused) they move focus.
 +  auto* tf = views::AsViewClass<views::Textfield>(fv);
-+  bool tf_all = false;
-+  bool at_start = false;
-+  bool at_end = false;
-+  if (tf) {
-+    const size_t len = tf->GetText().size();
-+    const gfx::Range r = tf->GetSelectedRange();
-+    tf_all = len == 0 || (r.GetMin() == 0 && r.GetMax() == len);
-+    at_start = r.is_empty() && r.start() == 0;
-+    at_end = r.is_empty() && r.start() == len;
-+  }
++  const TvCaret caret = tf ? TvCaret(*tf) : TvCaret();
 +  views::View* page = GetActiveContentsWebView();
 +  switch (key) {
 +    case ui::VKEY_DOWN:
-+      if (tf && !tf_all) {
++      if (tf && !caret.all_selected) {
 +        // Moving into the omnibox suggestions: release the webOS IME so the
 +        // next OK reaches the omnibox and opens the suggestion instead of
-+        // reopening the virtual keyboard (patch 0018).
++        // reopening the virtual keyboard (patch 0017).
 +        if (in_toolbar && GetWidget() && GetWidget()->GetInputMethod()) {
 +          GetWidget()->GetInputMethod()->SetVirtualKeyboardVisibilityIfEnabled(
 +              false);
@@ -266,14 +672,15 @@ index 4a2d263..02274ac 100644
 +      }
 +      if (in_tabs) {
 +        FocusToolbar();
++      } else if (has_bars) {
++        bars->SetPaneFocusAndFocusDefault();
 +      } else if (page) {
 +        page->RequestFocus();
-+        // Chrome's own pages: focus their first element (patch 0017).
-+        RunTvWebUiNav("down", /*from_edge=*/true);
++        TvFocusFirstInWebUi(GetActiveWebContents());
 +      }
 +      return true;
 +    case ui::VKEY_UP:
-+      if (tf && !tf_all) {
++      if (tf && !caret.all_selected) {
 +        if (in_toolbar && GetWidget() && GetWidget()->GetInputMethod()) {
 +          GetWidget()->GetInputMethod()->SetVirtualKeyboardVisibilityIfEnabled(
 +              false);
@@ -288,16 +695,35 @@ index 4a2d263..02274ac 100644
 +      return true;
 +    case ui::VKEY_LEFT:
 +    case ui::VKEY_RIGHT:
-+      if (tf && !tf_all && !(key == ui::VKEY_LEFT ? at_start : at_end)) {
++      if (tf && !caret.all_selected &&
++          !(key == ui::VKEY_LEFT ? caret.at_start : caret.at_end)) {
 +        return false;  // move the caret
 +      }
 +      fm->AdvanceFocus(/*reverse=*/key == ui::VKEY_LEFT);
 +      return true;
 +    case ui::VKEY_ESCAPE:
-+      if (tf && !tf_all) {
++      if (tf && !caret.all_selected) {
 +        return false;  // the omnibox reverts the edit first
 +      }
 +      if (page) {
++        // At startup the empty omnibox owns focus. Count Back here as
++        // the first exit press only on a pristine New Tab. Never bypass
++        // an edit, the virtual keyboard, page history or a site's Back.
++        if (in_toolbar && tf && tf->GetText().empty() &&
++            !ui::InputMethodNevaObserver::KeyboardShown() &&
++            !chrome::CanGoBack(browser())) {
++          if (auto* contents = GetActiveWebContents()) {
++            const auto& url = contents->GetLastCommittedURL().spec();
++            if (url == "chrome://newtab/" || url == "chrome://new-tab-page/" ||
++                url == base::StrCat({"chrome-extension://",
++                                     extension_misc::kTvToolsExtensionId,
++                                     "/home.html"})) {
++              page->RequestFocus();
++              TvRemoteBack(this);
++              return true;
++            }
++          }
++        }
 +        page->RequestFocus();
 +      }
 +      return true;
@@ -311,56 +737,69 @@ index 4a2d263..02274ac 100644
    // Remove the layout manager to avoid dangling. This needs to be earlier than
    // other cleanups that destroy views referenced in the layout manager.
    SetLayoutManager(nullptr);
-@@ -3140,6 +3412,18 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
-   // - If the |browser_| is not for an app, and the |accelerator| is associated
-   //   with the browser, and it is not a reserved one, do nothing.
+@@ -3058,6 +3587,17 @@ void BrowserView::TitleWasSet(content::NavigationEntry* entry) {
+   UpdateAccessibleNameForRootView();
+ }
  
-+  // chromium-native (webOS, patch 0020): the remote's Back (evdev 412 =
-+  // Escape) on a page moves focus to the toolbar, so the browser UI is always
-+  // reachable even when a page (YouTube's player) keeps the arrow keys.
-+  // In fullscreen the page gets it (Escape leaves fullscreen there).
++void BrowserView::OnFocusChangedInPage(
++    const content::FocusedNodeDetails& details) {
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0017): all fields of a page share one
++  // TextInputClient, so what HandleTvRemoteKey() remembers would count for the
++  // next field too.
++  tv_keyboard_client_ = 0;
++  tv_arrow_client_ = 0;
++#endif
++}
++
+ void BrowserView::DidFinishNavigation(
+     content::NavigationHandle* navigation_handle) {
+   if (!navigation_handle->IsInPrimaryMainFrame() ||
+@@ -3303,6 +3843,18 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
+     return content::KeyboardEventProcessingResult::NOT_HANDLED;
+   }
+ 
++  // chromium-native (patch 0017): on Chrome's own pages the remote's Back
++  // closes an open dialog or menu, else goes back; those pages would use Escape
++  // for themselves. In a text field the key goes to the page.
 +  if (event.GetType() == blink::WebInputEvent::Type::kRawKeyDown &&
 +      event.windows_key_code == ui::VKEY_ESCAPE &&
 +      !(event.GetModifiers() & blink::WebInputEvent::kKeyModifiers) &&
-+      !IsFullscreen()) {
-+    FocusToolbar();
++      !IsFullscreen() && IsTvWebUiPage(GetActiveWebContents()) &&
++      !TvFocusInTextField(GetWidget())) {
++    TvRunWebUiBack(this, GetActiveWebContents());
 +    return content::KeyboardEventProcessingResult::HANDLED;
 +  }
 +
-   if (browser_->is_type_app() || browser_->is_type_app_popup()) {
-     // Let all keys fall through to a v1 app's web content, even accelerators.
-     // We don't use NOT_HANDLED_IS_SHORTCUT here. If we do that, the app
-@@ -3223,6 +3507,29 @@ void BrowserView::HandleDragEnded() {
+   ui::Accelerator accelerator =
+       ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
+ 
+@@ -3403,6 +3955,24 @@ void BrowserView::HandleDragEnded() {
  }
  
  bool BrowserView::HandleKeyboardEvent(const NativeWebKeyboardEvent& event) {
 +  // chromium-native (webOS, patch 0017): keys the page did not use. UP at the
 +  // top of the page moves focus to the toolbar; the remote's Back (Escape)
-+  // goes back in history when it can.
++  // goes back in history when it can (patch 0017).
 +  if (event.GetType() == blink::WebInputEvent::Type::kRawKeyDown &&
 +      !(event.GetModifiers() & blink::WebInputEvent::kKeyModifiers)) {
 +    const int key = event.windows_key_code;
-+    // Chrome's own pages (shadow DOM): our own spatial navigation; UP above
-+    // the first element still reaches the toolbar.
-+    if (IsTvWebUiPage(GetActiveWebContents()) &&
-+        (key == ui::VKEY_UP || key == ui::VKEY_DOWN || key == ui::VKEY_LEFT ||
-+         key == ui::VKEY_RIGHT)) {
-+      RunTvWebUiNav(key == ui::VKEY_UP     ? "up"
-+                    : key == ui::VKEY_DOWN ? "down"
-+                    : key == ui::VKEY_LEFT ? "left"
-+                                           : "right",
-+                    /*from_edge=*/false);
++    // The page gets Back first (YouTube on TV uses it); a Back it did not use
++    // goes back. A fullscreen video takes Escape before the page (Browser's
++    // exclusive access handling), so Back still leaves fullscreen first.
++    if (key == ui::VKEY_ESCAPE) {
++      TvRemoteBack(this);
 +      return true;
 +    }
 +    if (key == ui::VKEY_UP) {
-+      FocusToolbar();
++      TvFocusAbovePage(this);
 +      return true;
 +    }
 +  }
    if (browser_widget_->HandleKeyboardEvent(event)) {
      return true;
    }
-@@ -4837,6 +5144,14 @@ void BrowserView::AddedToWidget() {
+@@ -5114,6 +5684,22 @@ void BrowserView::AddedToWidget() {
    // it later when all we have is a native view.
    GetWidget()->SetNativeWindowProperty(kBrowserViewKey, this);
  
@@ -370,16 +809,23 @@ index 4a2d263..02274ac 100644
 +    tv_remote_key_handler_ = std::make_unique<TvRemoteKeyHandler>(
 +        this, GetWidget()->GetNativeWindow());
 +  }
++  // chromium-native (patch 0017): arrows in bubbles and dialogs, once per
++  // process (it lives as long as the process).
++  static TvDialogKeyHandler* tv_dialog_keys = nullptr;
++  if (!tv_dialog_keys) {
++    tv_dialog_keys = new TvDialogKeyHandler();
++    aura::Env::GetInstance()->AddPreTargetHandler(
++        tv_dialog_keys, ui::EventTarget::Priority::kSystem);
++  }
 +#endif
 +
    // Stow a pointer to the browser's profile onto the window handle so that we
    // can get it later when all we have is a native view.
    GetWidget()->SetNativeWindowProperty(Profile::kProfileKey,
 diff --git a/src/chrome/browser/ui/views/frame/browser_view.h b/src/chrome/browser/ui/views/frame/browser_view.h
-index c6bcc52..4e039be 100644
 --- a/src/chrome/browser/ui/views/frame/browser_view.h
 +++ b/src/chrome/browser/ui/views/frame/browser_view.h
-@@ -108,6 +108,8 @@ class VerticalTabStripStateController;
+@@ -114,6 +114,8 @@ class VerticalTabStripStateController;
  }  // namespace tabs
  
  namespace ui {
@@ -388,7 +834,16 @@ index c6bcc52..4e039be 100644
  class NativeTheme;
  }  // namespace ui
  
-@@ -720,6 +722,13 @@ class BrowserView : public BrowserWindow,
+@@ -718,6 +720,8 @@ class BrowserView : public BrowserWindow,
+                                             bool visible) override;
+ 
+   // content::WebContentsObserver:
++  void OnFocusChangedInPage(
++      const content::FocusedNodeDetails& details) override;
+   void TitleWasSet(content::NavigationEntry* entry) override;
+   void DidFinishNavigation(
+       content::NavigationHandle* navigation_handle) override;
+@@ -736,6 +740,10 @@ class BrowserView : public BrowserWindow,
    void ViewHierarchyChanged(
        const views::ViewHierarchyChangedDetails& details) override;
    void AddedToWidget() override;
@@ -396,120 +851,174 @@ index c6bcc52..4e039be 100644
 +  // chromium-native (webOS): moves focus between the tab strip, the toolbar
 +  // and the page with the remote's arrow keys (patch 0017).
 +  bool HandleTvRemoteKey(ui::KeyEvent* event);
-+  // chromium-native (webOS): spatial navigation through the shadow DOM of
-+  // Chrome's own chrome:// pages (patch 0017).
-+  void RunTvWebUiNav(const char* direction, bool from_edge);
    void RemovedFromWidget() override;
    void PaintChildren(const views::PaintInfo& paint_info) override;
    void OnThemeChanged() override;
-@@ -1101,6 +1110,11 @@ class BrowserView : public BrowserWindow,
-   // The owning Browser object. `browser_` will outlive this.
-   const raw_ptr<Browser> browser_;
+@@ -1106,6 +1114,15 @@ class BrowserView : public BrowserWindow,
+   // The owning BrowserWindowInterface object. `browser_` will outlive this.
+   const raw_ptr<BrowserWindowInterface> browser_;
  
 +  // chromium-native: aura pre-target handler for HandleTvRemoteKey().
 +  std::unique_ptr<ui::EventHandler> tv_remote_key_handler_;
-+  // chromium-native (patch 0021): text client the keyboard was opened for (compared only, never used).
++  // chromium-native (patch 0017): text client the keyboard was opened for
++  // (compared only, never used).
 +  uintptr_t tv_keyboard_client_ = 0;
++  // chromium-native (patch 0017): text client that got the last Up/Down key
++  // (compared only, never used).
++  uintptr_t tv_arrow_client_ = 0;
 +
    base::CallbackListSubscription chip_visibility_subscription_;
  
    // BrowserView layout (LTR one is pictured here).
 diff --git a/src/ui/base/ime/neva/input_method_neva_observer.cc b/src/ui/base/ime/neva/input_method_neva_observer.cc
-index c5a055c..8aa3573 100644
 --- a/src/ui/base/ime/neva/input_method_neva_observer.cc
 +++ b/src/ui/base/ime/neva/input_method_neva_observer.cc
-@@ -17,6 +17,7 @@
- #include "ui/base/ime/neva/input_method_neva_observer.h"
+@@ -18,6 +18,7 @@
  
  #include "base/logging.h"
-+#include "base/time/time.h"
  #include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
  #include "ui/base/ime/neva/input_method_common.h"
  #include "ui/base/ime/text_input_client.h"
-@@ -125,6 +126,16 @@ void InputMethodNevaObserver::OnCaretBoundsChanged(const TextInputClient* client
+ #include "ui/display/display.h"
+@@ -43,6 +44,15 @@ bool FitsScreenBounds(const gfx::Rect& rectangle) {
+   return result;
+ }
+ 
++// chromium-native (patch 0017): deadline of the one allowed keyboard request.
++base::TimeTicks g_allow_show_until;
++
++// chromium-native (patch 0017): true from our keyboard request until the next
++// hide request.
++bool g_keyboard_shown = false;
++// Compared only: another focused field starts without the keyboard.
++const void* g_keyboard_client = nullptr;
++
+ }  // namespace
+ 
+ InputMethodNevaObserver::InputMethodNevaObserver() {
+@@ -125,6 +135,16 @@ void InputMethodNevaObserver::OnCaretBoundsChanged(const TextInputClient* client
    SetSurroundingText(text, cursor_position, anchor_position);
  }
  
-+namespace {
-+// chromium-native (patch 0022): deadline of the one allowed keyboard request.
-+base::TimeTicks g_allow_show_until;
-+}  // namespace
-+
 +// static
 +void InputMethodNevaObserver::AllowShowOnce() {
 +  g_allow_show_until = base::TimeTicks::Now() + base::Milliseconds(1500);
 +}
 +
++// static
++bool InputMethodNevaObserver::KeyboardShown() {
++  return g_keyboard_shown;
++}
++
  void InputMethodNevaObserver::SetImeEnabled(bool enable) {
    is_enabled_ = enable;
  }
-@@ -145,11 +156,18 @@ void InputMethodNevaObserver::OnTextInputStateChanged(
+@@ -134,6 +154,10 @@ void InputMethodNevaObserver::OnTextInputStateChanged(
+   if (!is_enabled_)
+     return;
+ 
++  if (client != g_keyboard_client) {
++    g_keyboard_client = client;
++    g_keyboard_shown = false;
++  }
+   if (client) {
+     if (client->GetTextInputType() != TEXT_INPUT_TYPE_NONE) {
+       TextInputInfo input_info;
+@@ -144,11 +168,20 @@ void InputMethodNevaObserver::OnTextInputStateChanged(
        if (FitsScreenBounds(rectangle))
          input_info.input_panel_rectangle = rectangle;
        OnTextInputInfoChanged(input_info);
 -      if (!client->SystemKeyboardDisabled())
 -        OnShowIme();
-+      // chromium-native (patch 0021): on the TV the keyboard opens only when
++      // chromium-native (patch 0017): on the TV the keyboard opens only when
 +      // the user presses OK on the field (BrowserView::HandleTvRemoteKey asks
 +      // via SetVirtualKeyboardVisibilityIfEnabled), not on focus.
      } else {
-       OnHideIme(ImeHiddenType::kDeactivate);
++      g_keyboard_shown = false;
+       OnHideIme();
      }
 +  } else {
-+    // chromium-native (patch 0018): Chrome's own UI has no text input client
-+    // when a button or tab is focused. Without this the webOS text model stayed
-+    // active after leaving the omnibox, LG's IME kept the remote's keys, and OK
-+    // on any button opened the virtual keyboard.
-+    OnHideIme(ImeHiddenType::kDeactivate);
++    // chromium-native (patch 0017): Chrome's own UI has no text input client
++    // when a button or tab is focused. Without this the webOS text model stays
++    // active after leaving the omnibox, LG's IME keeps the remote's keys, and
++    // OK on any button opens the virtual keyboard.
++    g_keyboard_shown = false;
++    OnHideIme();
    }
  }
  
-@@ -165,9 +183,14 @@ void InputMethodNevaObserver::OnVirtualKeyboardVisibilityChangedIfEnabled(
+@@ -156,6 +189,7 @@ void InputMethodNevaObserver::OnInputMethodDestroyed(const InputMethod* input_me
+   if (!is_enabled_)
+     return;
+ 
++  g_keyboard_shown = false;
+   OnHideIme();
+ }
+ 
+@@ -164,10 +198,18 @@ void InputMethodNevaObserver::OnVirtualKeyboardVisibilityChangedIfEnabled(
    if (!is_enabled_)
      return;
  
 -  if (should_show)
 +  if (should_show) {
-+    // chromium-native (patch 0022): only a request right after OK/click.
++    // chromium-native (patch 0017): only a request right after OK/click.
 +    if (base::TimeTicks::Now() > g_allow_show_until) {
 +      return;
 +    }
 +    g_allow_show_until = base::TimeTicks();
++    g_keyboard_shown = true;
      OnShowIme();
 -  else
-+  } else
-     OnHideIme(ImeHiddenType::kDeactivate);
++  } else {
++    g_keyboard_shown = false;
+     OnHideIme();
++  }
  }
  
+ }  // namespace ui
 diff --git a/src/ui/base/ime/neva/input_method_neva_observer.h b/src/ui/base/ime/neva/input_method_neva_observer.h
-index 035f3ba..4d4c03f 100644
 --- a/src/ui/base/ime/neva/input_method_neva_observer.h
 +++ b/src/ui/base/ime/neva/input_method_neva_observer.h
-@@ -48,6 +48,11 @@ class COMPONENT_EXPORT(UI_BASE_IME) InputMethodNevaObserver
+@@ -47,7 +47,16 @@ class COMPONENT_EXPORT(UI_BASE_IME) InputMethodNevaObserver
                                    size_t cursor_position,
                                    size_t anchor_position) = 0;
    void SetImeEnabled(bool enable);
-+  // chromium-native (patch 0022): the webOS keyboard opens only right after the
+-private:
++  // chromium-native (patch 0017): the webOS keyboard opens only right after the
 +  // user pressed OK (or clicked) on a text field. BrowserView calls this just
 +  // before asking for the keyboard; any other request (Blink's show-on-focus,
 +  // views::Textfield::OnFocus, the omnibox) is ignored.
 +  static void AllowShowOnce();
- private:
++  // chromium-native (patch 0017): LG's keyboard was opened by us and not hidden
++  // since.
++  static bool KeyboardShown();
++
++ private:
    bool is_enabled_ = false;
  };
+ 
 diff --git a/src/ui/ozone/platform/wayland/host/wayland_keyboard.cc b/src/ui/ozone/platform/wayland/host/wayland_keyboard.cc
-index 6bac269..ffea077 100644
 --- a/src/ui/ozone/platform/wayland/host/wayland_keyboard.cc
 +++ b/src/ui/ozone/platform/wayland/host/wayland_keyboard.cc
-@@ -473,6 +473,13 @@ void WaylandKeyboard::DispatchKey(unsigned int key,
+@@ -6,6 +6,7 @@
+ 
+ #include <keyboard-extension-unstable-v1-client-protocol.h>
+ #include <keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h>
++#include <linux/input-event-codes.h>
+ #include <sys/mman.h>
+ 
+ #include <cstddef>
+@@ -480,6 +481,14 @@ void WaylandKeyboard::DispatchKey(unsigned int key,
                                    int flags,
                                    KeyEventKind kind) {
    DomCode dom_code = KeycodeConverter::EvdevCodeToDomCode(key);
-+  // chromium-native (webOS): the LG remote's Back button is evdev 412
-+  // (KEY_PREVIOUS), which has no DomCode, so Chrome dropped it. Treat it as
-+  // Escape: closes menus and popups, leaves the toolbar, and BrowserView turns
-+  // an Escape the page did not use into "go back" (patch 0017).
-+  if (key == 412) {
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0017): the LG remote's Back button is KEY_PREVIOUS,
++  // which has no DomCode. Treat it as Escape: closes menus and popups, leaves
++  // the toolbar, and BrowserView turns an Escape the page did not use into "go
++  // back".
++  if (key == KEY_PREVIOUS) {
 +    dom_code = ui::DomCode::ESCAPE;
 +  }
    if (dom_code == ui::DomCode::NONE)

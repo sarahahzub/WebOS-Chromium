@@ -1,18 +1,18 @@
-# why: The TV's one renderer is reused for the next site, and V8 kept a large site's heap after leaving it (YouTube:
-# about 50 MB still in use on the next small page). With CN_WEBOS_NAV_RECLAIM (run.sh: the Saver memory profile),
-# 3 s after the next page has loaded, V8 gets a moderate memory pressure signal, which starts incremental marking;
-# V8 decides when to finish. Only when the page left had at least 24 MB, the new page is small, nothing plays, and
-# the last request was 45 s or more before. If V8 has already freed the heap, nothing is sent. On a 43UR7500 the
-# renderer used about 50 MB less 7 s after leaving YouTube, and the page paused for about 0.1 s. Logged as "cn-nav:".
-# (1.1.35 forced a full collection instead: 0.2 s pauses.)
+# why: Gives back memory that a page no longer needs. V8 gets a moderate memory pressure signal, which starts incremental
+# marking, and decides itself when to finish. Never while something plays. Logged as "cn-nav:".
+# - After leaving a large site (CN_WEBOS_NAV_RECLAIM): V8 keeps the old heap for the next site in the same process, about
+#   50 MB after YouTube. The signal comes 3 s after the next page has loaded, if the page left had at least 24 MB, the new
+#   one is small, and the last signal was 45 s or more before.
+# - After a page has loaded (CN_WEBOS_SETTLE_RECLAIM): V8 collects when a page allocates more, so a page that is just being
+#   read keeps the garbage of its own loading (Wikipedia 8 MB, GitHub 13 MB). The signal comes once, 5 s after loading, not
+#   on pages under 5 MB. media.opts "settle=off" turns this off.
 diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/render_frame_impl.cc
 --- a/src/content/renderer/render_frame_impl.cc
 +++ b/src/content/renderer/render_frame_impl.cc
-@@ -3,6 +3,14 @@
- // found in the LICENSE file.
-
+@@ -4,6 +4,14 @@
+ 
  #include "content/renderer/render_frame_impl.h"
-+
+ 
 +#if defined(OS_WEBOS)
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -20,19 +20,24 @@ diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/re
 +#include "third_party/blink/public/web/web_element.h"
 +#include "v8/include/v8-statistics.h"
 +#endif
-
++
  #include <algorithm>
  #include <memory>
-@@ -318,6 +326,33 @@
-
- #if defined(OS_WEBOS)
+ #include <optional>
+@@ -313,6 +321,109 @@ namespace {
+ 
+ #if BUILDFLAG(IS_WEBOS)
  const int kExtraCharsBeforeAndAfterSelection = 500;
 +
-+// Renderer main thread only. A new document can get a different RenderFrameImpl
-+// in the same process. Never retain a frame or isolate across that transition.
++// chromium-native (patch 0079): V8 cleans up by itself only after more
++// allocation, so the garbage of the page before and of loading a page would
++// stay while a page is being read. The state for ReclaimAfterNavigation() and
++// ReclaimSettledPage(), on the renderer's main thread. A new document can get a
++// different RenderFrameImpl in the same process, so it keeps no frame.
 +struct WebosNavigationReclaim {
-+  base::TimeTicks released;
-+  base::TimeTicks collected;
++  base::TimeTicks released;   // the page before was left
++  base::TimeTicks collected;  // by ReclaimAfterNavigation()
++  base::TimeTicks settled;    // by ReclaimSettledPage()
 +  uint64_t allocated = 0;
 +  size_t previous_bytes = 0;
 +  unsigned generation = 0;
@@ -54,93 +59,135 @@ diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/re
 +  fclose(file);
 +  return idle;
 +}
++
++size_t V8Bytes(v8::HeapStatistics& stats) {
++  return stats.used_heap_size() + stats.external_memory();
++}
++
++// A page with this much in V8 is worth a clean-up when it is left.
++constexpr size_t kReclaimMinPreviousBytes = 24 * 1024 * 1024;
++
++// Cleans up what the page before has left in V8, once the new one has loaded.
++void ReclaimAfterNavigation(base::WeakPtr<RenderFrameImpl> frame,
++                            unsigned generation,
++                            size_t previous_bytes) {
++  constexpr size_t kMinBytes = 12 * 1024 * 1024;
++  constexpr size_t kMaxNewBytes = 8 * 1024 * 1024;
++  auto& state = NavigationReclaimState();
++  const auto now = base::TimeTicks::Now();
++  if (!frame || !frame->GetWebFrame() || generation != state.generation ||
++      frame->GetWebFrame()->IsLoading() ||
++      now - state.released > base::Seconds(35) ||
++      (!state.collected.is_null() &&
++       now - state.collected < base::Seconds(45)) ||
++      !WebosPlaybackIdle()) {
++    return;
++  }
++  auto* isolate = frame->GetAgentGroupScheduler().Isolate();
++  v8::HeapStatistics stats;
++  isolate->GetHeapStatistics(&stats);
++  const size_t bytes = V8Bytes(stats);
++  // The live size can stay flat when new content replaces the old heap. Count
++  // allocations too, including objects already freed.
++  if (bytes < kMinBytes || bytes > previous_bytes + kMaxNewBytes ||
++      stats.total_allocated_bytes() < state.allocated ||
++      stats.total_allocated_bytes() - state.allocated > kMaxNewBytes) {
++    return;
++  }
++  // Muted media can be invisible to the native playback signal.
++  auto document = frame->GetWebFrame()->GetDocument();
++  if (!document.IsActive() ||
++      document.QuerySelector(blink::WebString::FromAscii("video, audio"))) {
++    return;
++  }
++  state.collected = now;
++  isolate->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
++  LOG(ERROR) << "cn-nav: incremental request, V8 bytes " << bytes
++             << " submitted in "
++             << (base::TimeTicks::Now() - now).InMilliseconds() << " ms";
++}
++
++// Cleans up the garbage of loading a page, which was loaded at `loaded`.
++void ReclaimSettledPage(base::WeakPtr<RenderFrameImpl> frame,
++                        unsigned generation,
++                        base::TimeTicks loaded) {
++  constexpr size_t kMinBytes = 5 * 1024 * 1024;  // less isn't worth a pause
++  auto& state = NavigationReclaimState();
++  if (!frame || !frame->GetWebFrame() || generation != state.generation ||
++      frame->GetWebFrame()->IsLoading() || state.collected >= loaded ||
++      state.settled >= loaded || !WebosPlaybackIdle()) {
++    return;
++  }
++  auto* isolate = frame->GetAgentGroupScheduler().Isolate();
++  v8::HeapStatistics stats;
++  isolate->GetHeapStatistics(&stats);
++  const size_t bytes = V8Bytes(stats);
++  if (bytes < kMinBytes) {
++    return;
++  }
++  // Not `collected`: that would keep ReclaimAfterNavigation() from cleaning up
++  // when this page is left within its 45 s.
++  state.settled = base::TimeTicks::Now();
++  isolate->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
++  LOG(ERROR) << "cn-nav: settled page, V8 bytes " << bytes;
++}
  #else
  const int kExtraCharsBeforeAndAfterSelection = 100;
- #endif
-@@ -4271,6 +4306,61 @@
+ #endif  // BUILDFLAG(IS_WEBOS)
+@@ -4338,6 +4449,29 @@ void RenderFrameImpl::DidFinishLoad() {
                           frame_->IsOutermostMainFrame());
    }
-
+ 
 +#if defined(OS_WEBOS)
++  // chromium-native (patch 0079)
 +  auto& reclaim = NavigationReclaimState();
-+  if (IsMainFrame() && reclaim.previous_bytes >= 24 * 1024 * 1024 &&
++  if (IsMainFrame() && reclaim.previous_bytes >= kReclaimMinPreviousBytes &&
 +      base::TimeTicks::Now() - reclaim.released < base::Seconds(30)) {
 +    const size_t previous = std::exchange(reclaim.previous_bytes, 0u);
-+    GetTaskRunner(blink::TaskType::kInternalDefault)->PostDelayedTask(
-+        FROM_HERE,
-+        base::BindOnce(
-+            [](base::WeakPtr<RenderFrameImpl> frame, unsigned generation,
-+               size_t old_bytes) {
-+              auto& state = NavigationReclaimState();
-+              const auto now = base::TimeTicks::Now();
-+              if (!frame || !frame->GetWebFrame() ||
-+                  generation != state.generation ||
-+                  frame->GetWebFrame()->IsLoading() ||
-+                  now - state.released > base::Seconds(35) ||
-+                  (!state.collected.is_null() &&
-+                   now - state.collected < base::Seconds(45)) ||
-+                  !WebosPlaybackIdle()) {
-+                return;
-+              }
-+              auto* isolate = frame->GetAgentGroupScheduler().Isolate();
-+              v8::HeapStatistics stats;
-+              isolate->GetHeapStatistics(&stats);
-+              const size_t bytes =
-+                  stats.used_heap_size() + stats.external_memory();
-+              // The live size can stay flat when new content replaces the old
-+              // heap. Count allocations too, including objects already freed.
-+              if (bytes < 12 * 1024 * 1024 ||
-+                  bytes > old_bytes + 8 * 1024 * 1024 ||
-+                  stats.total_allocated_bytes() < state.allocated ||
-+                  stats.total_allocated_bytes() - state.allocated >
-+                      8 * 1024 * 1024) {
-+                return;
-+              }
-+              // Muted media can be invisible to the native playback signal.
-+              auto document = frame->GetWebFrame()->GetDocument();
-+              if (!document.IsActive() ||
-+                  document.QuerySelector(
-+                      blink::WebString::FromAscii("video, audio"))) {
-+                return;
-+              }
-+              state.collected = now;
-+              isolate->MemoryPressureNotification(
-+                  v8::MemoryPressureLevel::kModerate);
-+              LOG(ERROR) << "cn-nav: incremental request, V8 bytes "
-+                           << bytes << " submitted in "
-+                           << (base::TimeTicks::Now() - now).InMilliseconds()
-+                           << " ms";
-+            },
-+            weak_factory_.GetWeakPtr(), reclaim.generation, previous),
-+        base::Seconds(3));
++    GetTaskRunner(blink::TaskType::kInternalDefault)
++        ->PostDelayedTask(
++            FROM_HERE,
++            base::BindOnce(&ReclaimAfterNavigation, weak_factory_.GetWeakPtr(),
++                           reclaim.generation, previous),
++            base::Seconds(3));
++  }
++  if (IsMainFrame() && getenv("CN_WEBOS_SETTLE_RECLAIM")) {
++    GetTaskRunner(blink::TaskType::kInternalDefault)
++        ->PostDelayedTask(
++            FROM_HERE,
++            base::BindOnce(&ReclaimSettledPage, weak_factory_.GetWeakPtr(),
++                           reclaim.generation, base::TimeTicks::Now()),
++            base::Seconds(5));
 +  }
 +#endif
 +
-   for (auto& observer : observers_)
+   for (auto& observer : observers_) {
      observer.DidFinishLoad();
- }
-@@ -4941,6 +5031,24 @@
-
+   }
+@@ -5037,6 +5171,26 @@ void RenderFrameImpl::DidCreateScriptContext(v8::Local<v8::Context> context,
+ 
  void RenderFrameImpl::WillReleaseScriptContext(v8::Local<v8::Context> context,
                                                 int world_id) {
 +#if defined(OS_WEBOS)
-+  if (world_id == ISOLATED_WORLD_ID_GLOBAL && IsMainFrame() &&
-+      getenv("CN_WEBOS_NAV_RECLAIM")) {
++  // chromium-native (patch 0079): see ReclaimAfterNavigation().
++  if (world_id == ISOLATED_WORLD_ID_GLOBAL && IsMainFrame()) {
 +    auto& state = NavigationReclaimState();
 +    ++state.generation;
-+    const auto now = base::TimeTicks::Now();
-+    const bool rapid = !state.released.is_null() &&
-+                       now - state.released < base::Seconds(6);
-+    v8::HeapStatistics stats;
-+    GetAgentGroupScheduler().Isolate()->GetHeapStatistics(&stats);
-+    const size_t bytes = stats.used_heap_size() + stats.external_memory();
-+    if (bytes >= 24 * 1024 * 1024) {
-+      state.released = now;
++    if (getenv("CN_WEBOS_NAV_RECLAIM")) {
++      const auto now = base::TimeTicks::Now();
++      const bool rapid =
++          !state.released.is_null() && now - state.released < base::Seconds(6);
++      v8::HeapStatistics stats;
++      GetAgentGroupScheduler().Isolate()->GetHeapStatistics(&stats);
++      const size_t bytes = V8Bytes(stats);
++      if (bytes >= kReclaimMinPreviousBytes) {
++        state.released = now;
++      }
++      state.allocated = stats.total_allocated_bytes();
++      state.previous_bytes = rapid ? 0 : bytes;
 +    }
-+    state.allocated = stats.total_allocated_bytes();
-+    state.previous_bytes = rapid ? 0 : bytes;
 +  }
 +#endif
-   for (auto& observer : observers_)
+   for (auto& observer : observers_) {
      observer.WillReleaseScriptContext(context, world_id);
- }
+   }

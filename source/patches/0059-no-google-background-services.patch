@@ -1,43 +1,61 @@
-# why: Less talking to Google in the background (apps-repo review, measured with a net log in the twin): no FCM
+# why: Fewer background requests to Google: no FCM
 # invalidation listeners (cloud policy and remote commands, which a TV never has; they checked in and registered
 # with android.clients.google.com and mtalk.google.com at every start), no requests to accounts.google.com while no
 # OAuth client is set up (ListAccounts at every start; signing in can't work without keys, and with the user's own
 # keys the block steps aside), and no on-device AI models manifest (update.googleapis.com and edgedl.me.gvt1.com at
 # every start). Web push for sites still works through GCM.
 diff --git a/src/chrome/browser/component_updater/optimization_guide_on_device_model_installer.cc b/src/chrome/browser/component_updater/optimization_guide_on_device_model_installer.cc
-index 2210b0e..6e5234f 100644
 --- a/src/chrome/browser/component_updater/optimization_guide_on_device_model_installer.cc
 +++ b/src/chrome/browser/component_updater/optimization_guide_on_device_model_installer.cc
-@@ -589,6 +589,10 @@ class ManifestAssetManagerDelegateImpl final
-       return;
-     }
-     manifest_registered_ = true;
+@@ -458,7 +458,14 @@ class ManifestProviderImpl final : public optimization_guide::ManifestProvider {
+ 
+  private:
+   void MaybeRegisterManifestComponent() {
+-    if (manifest_registered_ || !g_browser_process) {
++    if (manifest_registered_) {
++      return;
++    }
++    manifest_registered_ = true;
++#if !defined(OS_WEBOS)
 +    // chromium-native (patch 0059): no on-device AI models on the TV, so no
-+    // models manifest either (update.googleapis.com and a download from
-+    // edgedl.me.gvt1.com at every start, despite --disable-component-update).
-+    return;
-     if (!g_browser_process) {
++    // models manifest either (--disable-component-update doesn't stop it).
++    if (!g_browser_process) {
        return;
      }
+ 
+@@ -485,6 +492,7 @@ class ManifestProviderImpl final : public optimization_guide::ManifestProvider {
+                    }
+                  },
+                  on_demand_priority_));
++#endif  // !defined(OS_WEBOS)
+   }
+ 
+   void OnManifestReady(base::FilePath install_dir) {
 diff --git a/src/chrome/browser/invalidation/profile_invalidation_provider_factory.cc b/src/chrome/browser/invalidation/profile_invalidation_provider_factory.cc
-index a602f40..79b60da 100644
 --- a/src/chrome/browser/invalidation/profile_invalidation_provider_factory.cc
 +++ b/src/chrome/browser/invalidation/profile_invalidation_provider_factory.cc
-@@ -73,6 +73,12 @@ std::unique_ptr<IdentityProvider> CreateIdentityProvider(Profile* profile) {
+@@ -50,6 +50,12 @@ std::unique_ptr<InvalidationListener> CreateInvalidationListener(
  // static
  ProfileInvalidationProvider* ProfileInvalidationProviderFactory::GetForProfile(
      Profile* profile) {
++#if defined(OS_WEBOS)
 +  // chromium-native (patch 0059): no FCM invalidations. They are for cloud
-+  // (enterprise) policy and remote commands, which a TV never has, and their
-+  // listeners registered with Google's push service at every start
-+  // (android.clients.google.com, mtalk.google.com). Every caller handles no
-+  // provider. Web push for sites still uses GCM when a site subscribes.
++  // policy and remote commands, which a TV never has. Web push for sites still
++  // uses GCM.
 +  return nullptr;
++#else
  #if BUILDFLAG(IS_CHROMEOS)
    if (ash::IsSigninBrowserContext(profile) ||
        (user_manager::UserManager::IsInitialized() &&
+@@ -61,6 +67,7 @@ ProfileInvalidationProvider* ProfileInvalidationProviderFactory::GetForProfile(
+ #endif
+   return static_cast<ProfileInvalidationProvider*>(
+       GetInstance()->GetServiceForBrowserContext(profile, true));
++#endif  // defined(OS_WEBOS)
+ }
+ 
+ // static
 diff --git a/src/google_apis/gaia/gaia_auth_fetcher.cc b/src/google_apis/gaia/gaia_auth_fetcher.cc
-index d0d556d..cfd8966 100644
 --- a/src/google_apis/gaia/gaia_auth_fetcher.cc
 +++ b/src/google_apis/gaia/gaia_auth_fetcher.cc
 @@ -36,6 +36,7 @@

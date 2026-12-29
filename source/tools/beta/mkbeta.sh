@@ -6,11 +6,9 @@ set -e
 H=$(cd "$(dirname "$0")/../.." && pwd); B=$(mktemp -d); trap 'rm -rf $B' EXIT
 LIBDIR=
 if [ -n "$6" ]; then LIBDIR=$(cd "$6" && pwd); fi
-cp -r "$H/package" "$B/package"; rm -rf "$B/package/start" "$B/package/__pycache__"
+cp -r "$H/package" "$B/package"; rm -rf "$B/package/__pycache__"
 mkdir -p "$B/container/nss"; cp "$H/container/nss/ship-list.txt" "$B/container/nss/"
-# BETA_APP_ID / BETA_TITLE / BETA_BADGE: a separate app for one tester group. Used for "Chromium Beta WebOS 4"
-# (org.nativechromium.browser.webos4, 0.0.53-0.0.58); merged into Chromium Beta on 2026-11-05 (one build, webOS 4.4+),
-# so normal Beta releases need none of them: mkbeta.sh BROWSER_TAR VERSION LAUNCHER OUT "glibc=2.24,webos=webOS 4.4" LIBDIR
+# BETA_APP_ID, BETA_TITLE and BETA_BADGE make a separate app for one group of testers.
 AID=${BETA_APP_ID:-org.nativechromium.browser.beta}; ATI=${BETA_TITLE:-Chromium Beta}
 sed -e "s/^APP_ID=.*/APP_ID=$AID/" -e "s/^APP_TITLE=.*/APP_TITLE=$ATI/" "$H/config.env" > "$B/config.env"
 cd "$B/package"

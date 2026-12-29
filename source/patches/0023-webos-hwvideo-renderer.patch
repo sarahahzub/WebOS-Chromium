@@ -3,11 +3,12 @@
 # names. New content/renderer/media/cn_ndl_renderer.*: a media::Renderer that sends demuxed video and decoded S16
 # PCM audio to the launcher's socket ($CN_MEDIA_SOCK) and shows a VideoHole frame. Other streams (encrypted, other
 # codecs, audio only) use RendererImpl. Off unless the launcher sets CN_MEDIA_SOCK.
+# HEVC Main and Main 10 count as supported then. Chromium asks a list that the GPU process fills from its own hardware
+# decoders, of which the TV has none. Not on webOS 4: its old decoder takes only H.264.
 diff --git a/src/content/renderer/BUILD.gn b/src/content/renderer/BUILD.gn
-index bed78f2d3..6e0207275 100644
 --- a/src/content/renderer/BUILD.gn
 +++ b/src/content/renderer/BUILD.gn
-@@ -80,6 +80,8 @@ target(link_target_type, "renderer") {
+@@ -81,6 +81,8 @@ target(link_target_type, "renderer") {
      "media/batching_media_log.h",
      "media/inspector_media_event_handler.cc",
      "media/inspector_media_event_handler.h",
@@ -18,18 +19,24 @@ index bed78f2d3..6e0207275 100644
      "media/media_interface_factory.cc",
 diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/renderer/media/cn_ndl_renderer.cc
 new file mode 100644
-index 000000000..7e90d4402
 --- /dev/null
 +++ b/src/content/renderer/media/cn_ndl_renderer.cc
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,929 @@
++// Copyright 2026 The WebOS Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
 +// chromium-native (patch 0023): see cn_ndl_renderer.h.
 +//
-+// CnNdlRenderer plays a <video> on LG's hardware decoder. It reads demuxed video packets (Annex B for H.264/HEVC,
-+// raw frames for VP9/AV1), decodes audio itself with FFmpeg to S16 stereo PCM (NDL takes PCM; AAC/MP3/Vorbis/Opus
-+// all work that way), and sends both over $CN_MEDIA_SOCK to the launcher with a small lead. The picture is drawn by
-+// the TV on its video plane; Chrome only shows a VideoHole frame, which viz turns into a transparent hole and whose
++// CnNdlRenderer plays a <video> on LG's hardware decoder. It reads demuxed
++// video packets (Annex B for H.264/HEVC, raw frames for VP9/AV1), decodes audio
++// itself with FFmpeg to S16 stereo PCM (NDL takes PCM; AAC/MP3/Vorbis/Opus all
++// work that way), and sends both over $CN_MEDIA_SOCK to the launcher with a
++// small lead. The picture is drawn by the TV on its video plane; Chrome only
++// shows a VideoHole frame, which viz turns into a transparent hole and whose
 +// position it reports to the launcher (patch 0023, skia_renderer.cc).
-+// Streams it cannot take (other codecs, encrypted, audio-only, odd sample rates, no launcher) go to RendererImpl.
++// Streams it cannot take (other codecs, encrypted, audio-only, odd sample
++// rates, no launcher) go to RendererImpl.
 +
 +#include "content/renderer/media/cn_ndl_renderer.h"
 +
@@ -38,24 +45,31 @@ index 000000000..7e90d4402
 +#include <sys/un.h>
 +#include <unistd.h>
 +
-+#include <cerrno>
 +#include <algorithm>
++#include <array>
++#include <cerrno>
 +#include <cmath>
 +#include <cstdlib>
 +#include <cstring>
 +#include <deque>
++#include <optional>
 +#include <vector>
 +
 +#include "base/functional/bind.h"
 +#include "base/functional/callback_helpers.h"
 +#include "base/logging.h"
 +#include "base/memory/weak_ptr.h"
++#include "base/synchronization/lock.h"
++#include "base/task/bind_post_task.h"
 +#include "base/task/sequenced_task_runner.h"
++#include "base/thread_annotations.h"
 +#include "base/time/time.h"
 +#include "base/unguessable_token.h"
 +#include "media/base/audio_buffer.h"
 +#include "media/base/audio_bus.h"
 +#include "media/base/audio_decoder_config.h"
++#include "media/base/audio_parameters.h"
++#include "media/base/audio_timestamp_helper.h"
 +#include "media/base/decoder_buffer.h"
 +#include "media/base/demuxer_stream.h"
 +#include "media/base/media_resource.h"
@@ -66,6 +80,8 @@ index 000000000..7e90d4402
 +#include "media/base/video_decoder_config.h"
 +#include "media/base/video_frame.h"
 +#include "media/base/video_renderer_sink.h"
++#include "media/base/video_transformation.h"
++#include "media/filters/audio_renderer_algorithm.h"
 +#include "media/filters/ffmpeg_audio_decoder.h"
 +#include "media/filters/opus_audio_decoder.h"
 +
@@ -73,35 +89,193 @@ index 000000000..7e90d4402
 +namespace {
 +
 +enum : uint32_t { kOpen = 1, kVideo = 2, kAudio = 3, kClose = 4, kSrc = 6 };
-+struct Open { uint64_t token[2]; int32_t codec, width, height, audio_rate, audio_channels; };
-+struct Src { uint64_t token[2]; int32_t w, h; };
++struct Src {
++  uint64_t token[2];
++  int32_t w, h;
++};
 +
 +int NdlCodec(media::VideoCodec c) {
 +  switch (c) {
-+    case media::VideoCodec::kH264: return 1;
-+    case media::VideoCodec::kHEVC: return 2;
-+    case media::VideoCodec::kVP9: return 3;
-+    case media::VideoCodec::kAV1: return 4;
-+    default: return 0;
++    case media::VideoCodec::kH264:
++      return 1;
++    case media::VideoCodec::kHEVC:
++      return 2;
++    case media::VideoCodec::kVP9:
++      return 3;
++    case media::VideoCodec::kAV1:
++      return 4;
++    default:
++      return 0;
 +  }
 +}
 +bool NdlRate(int hz) {
-+  return hz == 48000 || hz == 44100 || hz == 32000 || hz == 24000 || hz == 16000 || hz == 12000 || hz == 8000 ||
-+         hz == 22050;
++  return hz == 48000 || hz == 44100 || hz == 32000 || hz == 24000 ||
++         hz == 16000 || hz == 12000 || hz == 8000 || hz == 22050;
 +}
 +int EnvInt(const char* name, int def) {
 +  const char* v = getenv(name);
 +  return v && *v ? atoi(v) : def;
 +}
++// webOS 5 and newer: when LG's player last refused a stream, by NdlCodec().
++// Used on the media thread only.
++constinit std::array<base::TimeTicks, 5> g_refused_at;
++
++bool IsHdr(const media::VideoDecoderConfig& c) {
++  const auto transfer = c.color_space_info().transfer();
++  return transfer == media::VideoColorSpace::TransferID::SMPTEST2084 ||
++         transfer == media::VideoColorSpace::TransferID::ARIB_STD_B67;
++}
++
++// LG's decoders take 4:2:0 only, and H.264 in 8 bits only. An unknown profile
++// (possible for files) passes.
++bool SuitableProfile(media::VideoCodecProfile profile) {
++  switch (profile) {
++    case media::H264PROFILE_HIGH10PROFILE:
++    case media::H264PROFILE_HIGH422PROFILE:
++    case media::H264PROFILE_HIGH444PREDICTIVEPROFILE:
++    case media::VP9PROFILE_PROFILE1:
++    case media::VP9PROFILE_PROFILE3:
++    case media::AV1PROFILE_PROFILE_HIGH:
++    case media::AV1PROFILE_PROFILE_PRO:
++      return false;
++    default:
++      return true;
++  }
++}
++
++// The speed to play at for the page's playback rate. Live players change the
++// rate by a few percent to stay close to the live edge. That stays at normal
++// speed: another speed needs the sound decoded and stretched here.
++double PlaybackSpeed(double rate) {
++  return std::abs(rate - 1.0) < 0.11 ? 1.0 : rate;
++}
++
++// The page's clock. It runs with the wall clock while the video plays, but
++// never more than kMaxAhead past the newest frame the demuxer has given:
++// without data it stands still, and it goes on from there when data arrives.
++// media::Renderer::GetMediaTime() may be called on any thread, hence the lock.
++class MediaClock {
++ public:
++  // The media time is `t` now. The clock waits there for the first frame.
++  void Start(base::TimeDelta t) {
++    base::AutoLock hold(lock_);
++    ChangeSpeed();
++    started_ = true;
++    limit_ = t;
++    Set(t);
++  }
++  void Stop() {
++    base::AutoLock hold(lock_);
++    Set(NowLocked());
++    started_ = false;
++  }
++  void SetPlaying(bool playing) {
++    base::AutoLock hold(lock_);
++    Set(NowLocked());
++    playing_ = playing;
++  }
++  // The media plays at `speed` from the media time `from` on.
++  void SetSpeed(double speed, base::TimeDelta from) {
++    base::AutoLock hold(lock_);
++    Set(NowLocked());
++    next_speed_ = speed;
++    change_at_ = from;
++    if (change_at_ <= media_) {
++      ChangeSpeed();
++    }
++  }
++  // Whether a change of the speed lies ahead.
++  bool WillChange() {
++    base::AutoLock hold(lock_);
++    NowLocked();
++    return !change_at_.is_max();
++  }
++  double SpeedAt(base::TimeDelta t) {
++    base::AutoLock hold(lock_);
++    NowLocked();
++    return t < change_at_ ? speed_ : next_speed_;
++  }
++  // The demuxer has given a frame for the time `t`.
++  void HasDataUntil(base::TimeDelta t) {
++    base::AutoLock hold(lock_);
++    Set(NowLocked());
++    limit_ = std::max(limit_, t + kMaxAhead);
++  }
++  void HasAllData() { HasDataUntil(base::TimeDelta::Max()); }
++  base::TimeDelta Now() {
++    base::AutoLock hold(lock_);
++    return NowLocked();
++  }
++  // The wall time from now until the media time `t`, negative for the past.
++  base::TimeDelta Until(base::TimeDelta t) {
++    base::AutoLock hold(lock_);
++    const base::TimeDelta now = NowLocked();
++    if (t < change_at_) {
++      return (t - now) / speed_;
++    }
++    return (change_at_ - now) / speed_ + (t - change_at_) / next_speed_;
++  }
++  // Whether the clock stands still for lack of data.
++  bool Waits() {
++    base::AutoLock hold(lock_);
++    return started_ && playing_ && NowLocked() >= limit_;
++  }
++
++ private:
++  static constexpr base::TimeDelta kMaxAhead = base::Milliseconds(300);
++
++  void Set(base::TimeDelta media) EXCLUSIVE_LOCKS_REQUIRED(lock_) {
++    media_ = media;
++    wall_ = base::TimeTicks::Now();
++  }
++  void ChangeSpeed() EXCLUSIVE_LOCKS_REQUIRED(lock_) {
++    speed_ = next_speed_;
++    change_at_ = base::TimeDelta::Max();
++  }
++  base::TimeDelta NowLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_) {
++    if (!started_ || !playing_) {
++      return media_;
++    }
++    const base::TimeTicks wall = base::TimeTicks::Now();
++    base::TimeDelta t = media_ + (wall - wall_) * speed_;
++    if (t >= change_at_ && change_at_ < limit_) {
++      wall_ += (change_at_ - media_) / speed_;
++      media_ = change_at_;
++      ChangeSpeed();
++      t = media_ + (wall - wall_) * speed_;
++    }
++    if (t < limit_) {
++      return t;
++    }
++    media_ = limit_;
++    wall_ = wall;
++    return media_;
++  }
++
++  base::Lock lock_;
++  bool started_ GUARDED_BY(lock_) = false;
++  bool playing_ GUARDED_BY(lock_) = false;
++  double speed_ GUARDED_BY(lock_) = 1.0;
++  double next_speed_ GUARDED_BY(lock_) = 1.0;  // from `change_at_` on
++  base::TimeDelta change_at_ GUARDED_BY(lock_) =
++      base::TimeDelta::Max();                // Max: no change ahead
++  base::TimeDelta media_ GUARDED_BY(lock_);  // the media time at `wall_`
++  base::TimeTicks wall_ GUARDED_BY(lock_);
++  base::TimeDelta limit_ GUARDED_BY(lock_);
++};
 +
 +class CnNdlRenderer : public media::Renderer {
 + public:
 +  CnNdlRenderer(std::unique_ptr<media::Renderer> fallback,
 +                scoped_refptr<base::SequencedTaskRunner> task_runner,
 +                media::VideoRendererSink* sink,
-+                media::MediaLog* media_log)
-+      : fallback_(std::move(fallback)), task_runner_(std::move(task_runner)), sink_(sink), media_log_(media_log),
-+        token_(base::UnguessableToken::Create()), lead_(base::Milliseconds(EnvInt("CN_NDL_LEAD_MS", 150))) {}
++                media::MediaLog* media_log,
++                scoped_refptr<CnNdlRendererFactory::PcmOnly> pcm_only)
++      : fallback_(std::move(fallback)),
++        task_runner_(std::move(task_runner)),
++        sink_(sink),
++        media_log_(media_log),
++        pcm_only_(std::move(pcm_only)),
 +
 +  ~CnNdlRenderer() override {
 +    if (fd_ >= 0) {
@@ -110,7 +284,8 @@ index 000000000..7e90d4402
 +    }
 +  }
 +
-+  void Initialize(media::MediaResource* resource, media::RendererClient* client,
++  void Initialize(media::MediaResource* resource,
++                  media::RendererClient* client,
 +                  media::PipelineStatusCallback init_cb) override {
 +    resource_ = resource;
 +    client_ = client;
@@ -121,44 +296,52 @@ index 000000000..7e90d4402
 +      return;
 +    }
 +    vcfg_ = video_->video_decoder_config();
-+    video_->EnableBitstreamConverter();  // FFmpegDemuxer H.264/HEVC -> Annex B; MSE already is
-+    LOG(WARNING) << "cn-ndl: hardware video " << media::GetCodecName(vcfg_.codec()) << " "
-+                 << vcfg_.natural_size().ToString() << (audio_ ? " + audio" : "");
-+    if (audio_) {
-+      // Chromium decodes Opus (YouTube's audio) with OpusAudioDecoder; FFmpeg's decoder rejects it (on the TV:
-+      // "audio decoder init failed" -> software playback). Everything else (AAC, MP3, Vorbis, FLAC) is FFmpeg.
-+      if (audio_->audio_decoder_config().codec() == media::AudioCodec::kOpus) {
-+        audio_decoder_ = std::make_unique<media::OpusAudioDecoder>(task_runner_);
-+      } else {
-+        audio_decoder_ = std::make_unique<media::FFmpegAudioDecoder>(task_runner_, media_log_);
-+      }
-+      audio_decoder_->Initialize(
-+          audio_->audio_decoder_config(), nullptr,
-+          base::BindOnce(&CnNdlRenderer::OnAudioDecoderInit, weak_.GetWeakPtr(), std::move(init_cb)),
-+          base::BindRepeating(&CnNdlRenderer::OnAudioOutput, weak_.GetWeakPtr()), base::DoNothing());
-+      return;
-+    }
-+    FinishInit(std::move(init_cb));
++    // FFmpegDemuxer's H.264/HEVC to Annex B; MSE's already is.
++    video_->EnableBitstreamConverter();
++    LOG(WARNING) << "cn-ndl: hardware video "
++                 << media::GetCodecName(vcfg_.codec()) << " "
++                 << vcfg_.natural_size().ToString()
++                 << (audio_ ? " + audio" : "");
++    StartAudioDecoder(base::BindOnce(&CnNdlRenderer::OnAudioDecoderInit,
++                                     weak_.GetWeakPtr(), std::move(init_cb)));
 +  }
 +
++  // The pipeline calls these setters before Initialize(), so their values are
++  // kept for the software renderer.
 +  void SetCdm(media::CdmContext* cdm, CdmAttachedCB cb) override {
 +    if (fallback_mode_) {
 +      fallback_->SetCdm(cdm, std::move(cb));
 +      return;
 +    }
-+    std::move(cb).Run(false);
++    cdm_ = cdm;
++    std::move(cb).Run(true);
 +  }
 +  void SetLatencyHint(std::optional<base::TimeDelta> hint) override {
-+    if (fallback_mode_) fallback_->SetLatencyHint(hint);
++    latency_hint_ = hint;
++    if (fallback_mode_) {
++      fallback_->SetLatencyHint(hint);
++    }
 +  }
 +  void SetPreservesPitch(bool v) override {
-+    if (fallback_mode_) fallback_->SetPreservesPitch(v);
++    preserves_pitch_ = v;
++    if (stretcher_) {
++      stretcher_->SetPreservesPitch(v);
++    }
++    if (fallback_mode_) {
++      fallback_->SetPreservesPitch(v);
++    }
 +  }
 +  void SetRenderMutedAudio(bool v) override {
-+    if (fallback_mode_) fallback_->SetRenderMutedAudio(v);
++    render_muted_audio_ = v;
++    if (fallback_mode_) {
++      fallback_->SetRenderMutedAudio(v);
++    }
 +  }
 +  void SetWasPlayedWithUserActivationAndHighMediaEngagement(bool v) override {
-+    if (fallback_mode_) fallback_->SetWasPlayedWithUserActivationAndHighMediaEngagement(v);
++    played_with_engagement_ = v;
++    if (fallback_mode_) {
++      fallback_->SetWasPlayedWithUserActivationAndHighMediaEngagement(v);
++    }
 +  }
 +
 +  void Flush(base::OnceClosure cb) override {
@@ -168,6 +351,7 @@ index 000000000..7e90d4402
 +    }
 +    ++gen_;
 +    started_ = false;
++    clock_.Stop();
 +    pending_video_.reset();
 +    audio_queue_.clear();
 +    video_eos_ = audio_eos_ = ended_ = false;
@@ -175,11 +359,13 @@ index 000000000..7e90d4402
 +    SendClose();
 +    if (have_enough_) {
 +      have_enough_ = false;
-+      client_->OnBufferingStateChange(media::BUFFERING_HAVE_NOTHING, media::BUFFERING_CHANGE_REASON_UNKNOWN);
++      client_->OnBufferingStateChange(media::BUFFERING_HAVE_NOTHING,
++                                      media::BUFFERING_CHANGE_REASON_UNKNOWN);
 +    }
 +    if (audio_decoder_) {
 +      accept_audio_ = false;
-+      audio_decoder_->Reset(base::BindOnce(&CnNdlRenderer::OnAudioReset, weak_.GetWeakPtr(), std::move(cb)));
++      audio_decoder_->Reset(base::BindOnce(&CnNdlRenderer::OnAudioReset,
++                                           weak_.GetWeakPtr(), std::move(cb)));
 +      return;
 +    }
 +    task_runner_->PostTask(FROM_HERE, std::move(cb));
@@ -190,18 +376,25 @@ index 000000000..7e90d4402
 +      fallback_->StartPlayingFrom(t);
 +      return;
 +    }
++    if (audio_changed_ && !TakeAudioConfig()) {
++      Restart();
++      return;
++    }
 +    started_ = true;
 +    accept_audio_ = true;
-+    base_media_ = last_media_ = t;
-+    base_wall_ = open_wall_ = base::TimeTicks::Now();
++    audio_answered_ = !audio_;
++    start_ts_ = t;
++    starved_at_ = base::TimeTicks();
++    clock_.Start(t);
++    open_wall_ = base::TimeTicks::Now();
 +    last_video_ts_ = last_audio_end_ = t;
-+    SendOpen();
 +    RequestVideo();
 +    Pump();
 +    if (!ticking_) {
 +      ticking_ = true;
-+      task_runner_->PostDelayedTask(FROM_HERE, base::BindOnce(&CnNdlRenderer::Tick, weak_.GetWeakPtr()),
-+                                    base::Milliseconds(10));
++      task_runner_->PostDelayedTask(
++          FROM_HERE, base::BindOnce(&CnNdlRenderer::Tick, weak_.GetWeakPtr()),
++          base::Milliseconds(10));
 +    }
 +  }
 +
@@ -210,8 +403,6 @@ index 000000000..7e90d4402
 +      fallback_->SetPlaybackRate(rate);
 +      return;
 +    }
-+    base_media_ = MediaTime();
-+    base_wall_ = base::TimeTicks::Now();
 +    playing_ = rate > 0;
 +  }
 +
@@ -223,9 +414,12 @@ index 000000000..7e90d4402
 +    volume_ = volume;
 +  }
 +
-+  base::TimeDelta GetMediaTime() override { return fallback_mode_ ? fallback_->GetMediaTime() : MediaTime(); }
++  base::TimeDelta GetMediaTime() override {
++    return fallback_mode_ ? fallback_->GetMediaTime() : clock_.Now();
++  }
 +
-+  void OnTracksChanged(media::DemuxerStream::Type type, media::DemuxerStream* track,
++  void OnTracksChanged(media::DemuxerStream::Type type,
++                       media::DemuxerStream* track,
 +                       base::OnceClosure done) override {
 +    if (fallback_mode_) {
 +      fallback_->OnTracksChanged(type, track, std::move(done));
@@ -235,26 +429,93 @@ index 000000000..7e90d4402
 +  }
 +
 +  media::RendererType GetRendererType() override {
-+    return fallback_mode_ ? fallback_->GetRendererType() : media::RendererType::kContentEmbedderDefined;
++    return fallback_mode_ ? fallback_->GetRendererType()
++                          : media::RendererType::kContentEmbedderDefined;
 +  }
 +
 + private:
 +  bool Suitable() {
-+    if (!video_) return false;  // audio only: software is cheap
++    if (!video_) {
++      return false;  // audio only: software is cheap
++    }
 +    const auto vc = video_->video_decoder_config();
-+    if (!NdlCodec(vc.codec()) || vc.is_encrypted()) return false;
++    const int codec = NdlCodec(vc.codec());
++    if (!codec || vc.is_encrypted() || !SuitableProfile(vc.profile())) {
++      return false;
++    }
 +    if (audio_) {
 +      const auto ac = audio_->audio_decoder_config();
-+      if (ac.is_encrypted() || !NdlRate(ac.samples_per_second())) return false;
++      if (ac.is_encrypted() || !NdlRate(ac.samples_per_second())) {
++        return false;
++      }
 +    }
 +    return true;
 +  }
 +
++  // Decodes the sound here, for LG's player to get PCM. FFmpeg's decoder
++  // doesn't take Opus.
++  void StartAudioDecoder(media::AudioDecoder::InitCB init_cb) {
++    if (audio_config_.codec() == media::AudioCodec::kOpus) {
++      audio_decoder_ = std::make_unique<media::OpusAudioDecoder>(task_runner_);
++    } else {
++      audio_decoder_ =
++          std::make_unique<media::FFmpegAudioDecoder>(task_runner_, media_log_);
++    }
++    audio_decoder_->Initialize(
++        audio_config_, nullptr,
++        base::BindPostTask(task_runner_, std::move(init_cb)),
++        base::BindRepeating(&CnNdlRenderer::OnAudioOutput, weak_.GetWeakPtr()),
++        base::DoNothing());
++  }
++
++  // Takes over the audio track's present format. False if this renderer can't
++  // go on with it.
++  bool TakeAudioConfig() {
++    audio_changed_ = false;
++    audio_config_ = audio_->audio_decoder_config();
++    stretcher_.reset();
++    if (es_audio_) {
++      return UseEsAudio();
++    }
++    if (audio_config_.is_encrypted() ||
++        !NdlRate(audio_config_.samples_per_second())) {
++      return false;
++    }
++    audio_decode_pending_ = true;
++    StartAudioDecoder(
++        base::BindOnce(&CnNdlRenderer::OnAudioReinit, weak_.GetWeakPtr()));
++    return true;
++  }
++
++  // A new speed counts from the end of what LG's player already has. A further
++  // change waits until that one is reached.
++  void UpdateSpeed() {
++    if (clock_.WillChange()) {
++      return;
++    }
++    const base::TimeDelta from = std::max(last_audio_end_, last_video_ts_);
++    if (wanted_speed_ != clock_.SpeedAt(from)) {
++      clock_.SetSpeed(wanted_speed_, from);
++    }
++  }
++
++  // Lets the page's player start again at the present position, with a new
++  // renderer and a stream that begins with a key frame.
++  void Restart() {
++    started_ = false;
++    clock_.Stop();
++    client_->OnError(media::PIPELINE_ERROR_HARDWARE_CONTEXT_RESET);
++  }
++
 +  bool Connect() {
 +    const char* path = getenv("CN_MEDIA_SOCK");
-+    if (!path || !*path) return false;
++    if (!path || !*path) {
++      return false;
++    }
 +    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-+    if (fd < 0) return false;
++    if (fd < 0) {
++      return false;
++    }
 +    sockaddr_un a{};
 +    a.sun_family = AF_UNIX;
 +    strncpy(a.sun_path, path, sizeof(a.sun_path) - 1);
@@ -276,10 +537,24 @@ index 000000000..7e90d4402
 +      fd_ = -1;
 +    }
 +    audio_decoder_.reset();
++    if (cdm_) {
++      fallback_->SetCdm(cdm_, base::DoNothing());
++    }
++    if (latency_hint_) {
++      fallback_->SetLatencyHint(latency_hint_);
++    }
++    if (render_muted_audio_) {
++      fallback_->SetRenderMutedAudio(true);
++    }
++    fallback_->SetPreservesPitch(preserves_pitch_);
++    fallback_->SetVolume(volume_);
++    fallback_->SetWasPlayedWithUserActivationAndHighMediaEngagement(
++        played_with_engagement_);
 +    fallback_->Initialize(resource_, client_, std::move(init_cb));
 +  }
 +
-+  void OnAudioDecoderInit(media::PipelineStatusCallback init_cb, media::DecoderStatus status) {
++  void OnAudioDecoderInit(media::PipelineStatusCallback init_cb,
++                          media::DecoderStatus status) {
 +    if (!status.is_ok()) {
 +      LOG(WARNING) << "cn-ndl: audio decoder init failed, software playback";
 +      UseFallback(std::move(init_cb));
@@ -297,29 +572,27 @@ index 000000000..7e90d4402
 +  }
 +
 +  void PaintHole() {
-+    sink_->PaintSingleFrame(media::VideoFrame::CreateVideoHoleFrame(token_, natural_size_, base::TimeDelta()), true);
-+  }
-+
-+  // Media clock: wall clock while playing, held when paused; never runs more than 300 ms past the data we sent
-+  // (stall while the demuxer starves, so the page shows buffering instead of skipping).
-+  base::TimeDelta MediaTime() {
-+    base::TimeDelta t = base_media_;
-+    if (playing_ && started_) t += base::TimeTicks::Now() - base_wall_;
-+    if (started_ && !video_eos_) t = std::min(t, last_video_ts_ + base::Milliseconds(300));
-+    t = std::max(t, last_media_);
-+    last_media_ = t;
-+    return t;
++    sink_->PaintSingleFrame(media::VideoFrame::CreateVideoHoleFrame(
++                                token_, natural_size_, base::TimeDelta()),
++                            true);
 +  }
 +
 +  int64_t PtsMs(base::TimeDelta ts) {
-+    base::TimeDelta p = (base::TimeTicks::Now() - open_wall_) + (ts - MediaTime());
 +    return std::max<int64_t>(0, p.InMilliseconds());
 +  }
 +
-+  bool Send(uint32_t type, const void* a, size_t alen, const void* b, size_t blen) {
-+    if (fd_ < 0) return false;
++  bool Send(uint32_t type,
++            const void* a,
++            size_t alen,
++            const void* b,
++            size_t blen) {
++    if (fd_ < 0) {
++      return false;
++    }
 +    uint32_t hdr[2] = {type, static_cast<uint32_t>(alen + blen)};
-+    iovec iov[3] = {{hdr, sizeof(hdr)}, {const_cast<void*>(a), alen}, {const_cast<void*>(b), blen}};
++    iovec iov[3] = {{hdr, sizeof(hdr)},
++                    {const_cast<void*>(a), alen},
++                    {const_cast<void*>(b), blen}};
 +    size_t total = sizeof(hdr) + alen + blen;
 +    msghdr m{};
 +    m.msg_iov = iov;
@@ -327,7 +600,9 @@ index 000000000..7e90d4402
 +    while (total > 0) {
 +      ssize_t r = sendmsg(fd_, &m, MSG_NOSIGNAL);
 +      if (r < 0) {
-+        if (errno == EINTR) continue;
++        if (errno == EINTR) {
++          continue;
++        }
 +        PLOG(ERROR) << "cn-ndl: launcher socket";
 +        close(fd_);
 +        fd_ = -1;
@@ -354,16 +629,13 @@ index 000000000..7e90d4402
 +    out[1] = token_.GetLowForSerialization();
 +  }
 +
-+  void SendOpen() {
 +    Open o{};
 +    Token(o.token);
 +    o.codec = NdlCodec(vcfg_.codec());
 +    o.width = natural_size_.width();
 +    o.height = natural_size_.height();
-+    o.audio_rate = audio_ ? audio_->audio_decoder_config().samples_per_second() : 0;
 +    o.audio_channels = 2;
 +    Send(kOpen, &o, sizeof(o), nullptr, 0);
-+  }
 +  void SendClose() {
 +    uint64_t t[2];
 +    Token(t);
@@ -371,12 +643,17 @@ index 000000000..7e90d4402
 +  }
 +
 +  void RequestVideo() {
-+    if (video_read_pending_ || video_eos_ || pending_video_ || !started_) return;
++    if (video_read_pending_ || video_eos_ || pending_video_ || !started_) {
++      return;
++    }
 +    video_read_pending_ = true;
-+    video_->Read(1, base::BindOnce(&CnNdlRenderer::OnVideoRead, weak_.GetWeakPtr(), gen_));
++    video_->Read(1, base::BindOnce(&CnNdlRenderer::OnVideoRead,
++                                   weak_.GetWeakPtr(), gen_));
 +  }
 +
-+  void OnVideoRead(int gen, media::DemuxerStream::Status status, media::DemuxerStream::DecoderBufferVector bufs) {
++  void OnVideoRead(int gen,
++                   media::DemuxerStream::Status status,
++                   media::DemuxerStream::DecoderBufferVector bufs) {
 +    video_read_pending_ = false;
 +    if (gen != gen_ || !started_) {
 +      RequestVideo();
@@ -384,19 +661,30 @@ index 000000000..7e90d4402
 +    }
 +    switch (status) {
 +      case media::DemuxerStream::kOk:
-+        if (bufs.empty()) break;
++        if (bufs.empty()) {
++          break;
++        }
 +        if (bufs[0]->end_of_stream()) {
 +          video_eos_ = true;
++          clock_.HasAllData();
 +        } else {
 +          pending_video_ = std::move(bufs[0]);
++          clock_.HasDataUntil(pending_video_->timestamp());
++          // LG's player starts its timeline with the first frame, which a slow
++          // server may give late.
++          if (!sent_first_video_ && !asking_) {
++            open_wall_ = base::TimeTicks::Now();
++          }
 +        }
 +        break;
 +      case media::DemuxerStream::kConfigChanged: {
 +        auto c = video_->video_decoder_config();
-+        if (NdlCodec(c.codec()) != NdlCodec(vcfg_.codec())) {
++        const bool same_stream =
++            NdlCodec(c.codec()) == NdlCodec(vcfg_.codec()) &&
++        if (!same_stream) {
 +          vcfg_ = c;
 +          natural_size_ = c.natural_size();
-+          SendOpen();  // codec switch needs a new NDL stream
++          Reopen();
 +        } else if (c.natural_size() != natural_size_) {
 +          natural_size_ = c.natural_size();
 +          Src s{};
@@ -421,81 +709,124 @@ index 000000000..7e90d4402
 +  }
 +
 +  void RequestAudio() {
-+    if (!audio_ || audio_read_pending_ || audio_decode_pending_ || audio_eos_ || !started_) return;
-+    base::TimeDelta queued = audio_queue_.empty() ? base::TimeDelta()
-+                                                  : audio_queue_.back()->timestamp() - audio_queue_.front()->timestamp();
-+    if (queued > base::Seconds(1)) return;
++    if (!audio_ || audio_read_pending_ || audio_decode_pending_ ||
++        audio_changed_ || audio_eos_ || !started_) {
++      return;
++    }
 +    audio_read_pending_ = true;
-+    audio_->Read(1, base::BindOnce(&CnNdlRenderer::OnAudioRead, weak_.GetWeakPtr(), gen_));
++    audio_->Read(1, base::BindOnce(&CnNdlRenderer::OnAudioRead,
++                                   weak_.GetWeakPtr(), gen_));
 +  }
 +
-+  void OnAudioRead(int gen, media::DemuxerStream::Status status, media::DemuxerStream::DecoderBufferVector bufs) {
++  void OnAudioRead(int gen,
++                   media::DemuxerStream::Status status,
++                   media::DemuxerStream::DecoderBufferVector bufs) {
 +    audio_read_pending_ = false;
-+    if (gen != gen_ || !started_) return;
-+    if (status == media::DemuxerStream::kConfigChanged) {
-+      // New audio format mid-stream: re-init the decoder; keep going.
-+      audio_decode_pending_ = true;
-+      audio_decoder_->Initialize(audio_->audio_decoder_config(), nullptr,
-+                                 base::BindOnce(&CnNdlRenderer::OnAudioReinit, weak_.GetWeakPtr(), gen),
-+                                 base::BindRepeating(&CnNdlRenderer::OnAudioOutput, weak_.GetWeakPtr()),
-+                                 base::DoNothing());
++      if (gen == gen_ && started_) {
++        Pump();
++      }
++    if (gen != gen_ || !started_) {
 +      return;
 +    }
 +    if (status == media::DemuxerStream::kError) {
 +      client_->OnError(media::PIPELINE_ERROR_READ);
 +      return;
 +    }
-+    if (status != media::DemuxerStream::kOk || bufs.empty()) return;
-+    audio_decode_pending_ = true;
-+    bool eos = bufs[0]->end_of_stream();
-+    audio_decoder_->Decode(std::move(bufs[0]),
-+                           base::BindOnce(&CnNdlRenderer::OnAudioDecoded, weak_.GetWeakPtr(), gen, eos));
++    if (status != media::DemuxerStream::kOk || bufs.empty()) {
++    }
 +  }
-+
-+  void OnAudioReinit(int gen, media::DecoderStatus status) {
-+    audio_decode_pending_ = false;
-+    if (!status.is_ok()) client_->OnError(media::PIPELINE_ERROR_DECODE);
-+    if (gen == gen_) Pump();
-+  }
-+
 +  void OnAudioDecoded(int gen, bool eos, media::DecoderStatus status) {
 +    audio_decode_pending_ = false;
-+    if (gen != gen_) return;
++    if (gen != gen_) {
++      return;
++    }
 +    if (!status.is_ok()) {
 +      client_->OnError(media::PIPELINE_ERROR_DECODE);
 +      return;
 +    }
-+    if (eos) audio_eos_ = true;
++    if (eos) {
++      audio_eos_ = true;
++    }
 +    Pump();
 +  }
 +
 +  void OnAudioOutput(scoped_refptr<media::AudioBuffer> buf) {
-+    if (accept_audio_ && started_) audio_queue_.push_back(std::move(buf));
++    if (accept_audio_ && started_) {
++      audio_queue_.push_back(std::move(buf));
++    }
 +  }
 +
 +  void OnAudioReset(base::OnceClosure cb) { std::move(cb).Run(); }
 +
-+  void SendAudio(const media::AudioBuffer& b) {
-+    const int frames = b.frame_count(), ch = b.channel_count();
-+    if (frames <= 0 || ch <= 0) return;
-+    auto bus = media::AudioBus::Create(ch, frames);
-+    b.ReadFrames(frames, 0, 0, bus.get());
++  void SendAudio(scoped_refptr<media::AudioBuffer> b) {
++    const int frames = b->frame_count(), ch = b->channel_count();
++    if (frames <= 0 || ch <= 0) {
++      return;
++    }
++    const base::TimeDelta end = b->timestamp() + b->duration();
++    if (!stretcher_ && clock_.SpeedAt(b->timestamp()) == 1.0) {
++      auto bus = media::AudioBus::Create(ch, frames);
++      b->ReadFrames(frames, 0, 0, bus.get());
++      SendPcm(*bus, frames, b->timestamp(), b->timestamp());
++    } else {
++      StretchAudio(std::move(b), end);
++    }
++    last_audio_end_ = end;
++  }
++
++  // Sound for another speed, with its pitch kept as the page wants it.
++  void StretchAudio(scoped_refptr<media::AudioBuffer> b, base::TimeDelta end) {
++    const int rate = b->sample_rate(), block = rate / 50;
++    if (!stretcher_) {
++      stretcher_ = std::make_unique<media::AudioRendererAlgorithm>(media_log_);
++      stretcher_->Initialize(
++          media::AudioParameters(media::AudioParameters::AUDIO_PCM_LINEAR,
++                                 media::ChannelLayoutConfig(b->channel_layout(),
++                                                            b->channel_count()),
++                                 rate, block),
++          /*is_encrypted=*/false);
++      stretcher_->SetPreservesPitch(preserves_pitch_);
++      audio_anchored_ = false;
++    }
++    auto bus = media::AudioBus::Create(b->channel_count(), block);
++    stretcher_->EnqueueBuffer(std::move(b));
++    while (true) {
++      const base::TimeDelta ts =
++          end - media::AudioTimestampHelper::FramesToTime(
++                    stretcher_->BufferedFrames(), rate);
++      const int frames =
++          stretcher_->FillBuffer(bus.get(), 0, block, clock_.SpeedAt(ts));
++      if (frames <= 0) {
++        return;
++      }
++      SendPcm(*bus, frames, ts, stretched_);
++      stretched_ += media::AudioTimestampHelper::FramesToTime(frames, rate);
++    }
++  }
++
++  void SendPcm(const media::AudioBus& bus,
++               int frames,
++               base::TimeDelta ts,
++               base::TimeDelta line) {
++    const int ch = bus.channels();
 +    pcm_.resize(frames * 2);
 +    const float v = volume_;
 +    for (int i = 0; i < frames; i++) {
-+      float l = bus->channel(0)[i], r = ch > 1 ? bus->channel(1)[i] : l;
++      float l = bus.channel(0)[i], r = ch > 1 ? bus.channel(1)[i] : l;
 +      if (ch > 2) {  // simple downmix: centre (and the rest) at -3 dB
 +        float c = 0;
-+        for (int k = 2; k < ch; k++) c += bus->channel(k)[i];
++        for (int k = 2; k < ch; k++) {
++          c += bus.channel(k)[i];
++        }
 +        l += 0.707f * c / (ch - 2);
 +        r += 0.707f * c / (ch - 2);
 +      }
-+      pcm_[2 * i] = static_cast<int16_t>(std::clamp(l * v, -1.f, 1.f) * 32767.f);
-+      pcm_[2 * i + 1] = static_cast<int16_t>(std::clamp(r * v, -1.f, 1.f) * 32767.f);
++      pcm_[2 * i] =
++          static_cast<int16_t>(std::clamp(l * v, -1.f, 1.f) * 32767.f);
++      pcm_[2 * i + 1] =
++          static_cast<int16_t>(std::clamp(r * v, -1.f, 1.f) * 32767.f);
 +    }
-+    int64_t pts = PtsMs(b.timestamp());
 +    Send(kAudio, &pts, sizeof(pts), pcm_.data(), pcm_.size() * sizeof(int16_t));
-+    last_audio_end_ = b.timestamp() + b.duration();
 +  }
 +
 +  void SendVideo(const media::DecoderBuffer& b) {
@@ -516,28 +847,31 @@ index 000000000..7e90d4402
 +      return;
 +    }
 +    Pump();
-+    task_runner_->PostDelayedTask(FROM_HERE, base::BindOnce(&CnNdlRenderer::Tick, weak_.GetWeakPtr()),
-+                                  base::Milliseconds(10));
++    task_runner_->PostDelayedTask(
++        FROM_HERE, base::BindOnce(&CnNdlRenderer::Tick, weak_.GetWeakPtr()),
++        base::Milliseconds(10));
 +  }
 +
 +  void Pump() {
-+    if (!started_ || fallback_mode_) return;
-+    const base::TimeDelta now = MediaTime();
-+    if (pending_video_ && (playing_ ? pending_video_->timestamp() - now <= lead_ : !sent_first_video_)) {
-+      SendVideo(*pending_video_);
-+      pending_video_.reset();
++    if (!started_ || fallback_mode_) {
++      return;
 +    }
-+    while (playing_ && !audio_queue_.empty() && audio_queue_.front()->timestamp() - now <= lead_) {
-+      SendAudio(*audio_queue_.front());
++    UpdateSpeed();
++    const base::TimeDelta now = clock_.Now();
++    if (audio_changed_ && audio_queue_.empty() && es_queue_.empty() &&
++        now >= last_audio_end_ - lead_ && !ChangeAudioFormat()) {
++      return;
++    }
++    while (!audio_queue_.empty() &&
++           audio_due(audio_queue_.front()->timestamp())) {
++      SendAudio(std::move(audio_queue_.front()));
 +      audio_queue_.pop_front();
 +    }
 +    RequestVideo();
 +    RequestAudio();
-+    if (!have_enough_ && (sent_first_video_ || video_eos_) && (!audio_ || !audio_queue_.empty() || audio_eos_)) {
 +      have_enough_ = true;
-+      client_->OnBufferingStateChange(media::BUFFERING_HAVE_ENOUGH, media::BUFFERING_CHANGE_REASON_UNKNOWN);
-+    }
-+    if (!ended_ && video_eos_ && !pending_video_ && (!audio_ || (audio_eos_ && audio_queue_.empty())) &&
++      client_->OnBufferingStateChange(media::BUFFERING_HAVE_ENOUGH,
++                                      media::BUFFERING_CHANGE_REASON_UNKNOWN);
 +        now >= std::max(last_video_ts_, last_audio_end_)) {
 +      ended_ = true;
 +      client_->OnEnded();
@@ -553,6 +887,8 @@ index 000000000..7e90d4402
 +  raw_ptr<media::DemuxerStream> video_ = nullptr;
 +  raw_ptr<media::DemuxerStream> audio_ = nullptr;
 +  std::unique_ptr<media::AudioDecoder> audio_decoder_;
++  media::AudioDecoderConfig audio_config_;  // the format of the sound sent now
++  const scoped_refptr<CnNdlRendererFactory::PcmOnly> pcm_only_;
 +  const base::UnguessableToken token_;
 +  const base::TimeDelta lead_;
 +  media::VideoDecoderConfig vcfg_;
@@ -560,13 +896,22 @@ index 000000000..7e90d4402
 +  media::PipelineStatistics stats_;
 +  int fd_ = -1;
 +  int gen_ = 0;
-+  bool fallback_mode_ = false, started_ = false, playing_ = false, have_enough_ = false, ended_ = false;
-+  bool video_eos_ = false, audio_eos_ = false, sent_first_video_ = false, accept_audio_ = false;
-+  bool video_read_pending_ = false, audio_read_pending_ = false, audio_decode_pending_ = false;
++  bool fallback_mode_ = false, started_ = false, playing_ = false,
++       have_enough_ = false, ended_ = false;
++  bool video_eos_ = false, audio_eos_ = false, sent_first_video_ = false,
++       accept_audio_ = false;
++  bool video_read_pending_ = false, audio_read_pending_ = false,
++       audio_decode_pending_ = false;
++  bool audio_changed_ =
++      false;  // the track has a new format, not taken over yet
++  bool audio_answered_ =
++      false;  // the first audio read since the start has given sound or the end
++  base::TimeTicks starved_at_;
 +  bool ticking_ = false;
 +  float volume_ = 1.f;
-+  base::TimeDelta base_media_, last_media_, last_video_ts_, last_audio_end_;
-+  base::TimeTicks base_wall_, open_wall_;
++  MediaClock clock_;
++  base::TimeDelta start_ts_, last_video_ts_, last_audio_end_;
++  base::TimeTicks open_wall_;
 +  scoped_refptr<media::DecoderBuffer> pending_video_;
 +  std::deque<scoped_refptr<media::AudioBuffer>> audio_queue_;
 +  std::vector<int16_t> pcm_;
@@ -575,9 +920,12 @@ index 000000000..7e90d4402
 +
 +}  // namespace
 +
-+CnNdlRendererFactory::CnNdlRendererFactory(std::unique_ptr<media::RendererFactory> fallback,
-+                                           media::MediaLog* media_log)
-+    : fallback_(std::move(fallback)), media_log_(media_log) {}
++CnNdlRendererFactory::CnNdlRendererFactory(
++    std::unique_ptr<media::RendererFactory> fallback,
++    media::MediaLog* media_log)
++    : fallback_(std::move(fallback)),
++      media_log_(media_log),
++      pcm_only_(base::MakeRefCounted<PcmOnly>(false)) {}
 +CnNdlRendererFactory::~CnNdlRendererFactory() = default;
 +
 +// static
@@ -593,27 +941,35 @@ index 000000000..7e90d4402
 +    media::VideoRendererSink* video_renderer_sink,
 +    media::RequestOverlayInfoCB request_overlay_info_cb,
 +    const gfx::ColorSpace& target_color_space) {
-+  auto fallback = fallback_->CreateRenderer(media_task_runner, worker_task_runner, audio_renderer_sink,
-+                                            video_renderer_sink, std::move(request_overlay_info_cb),
-+                                            target_color_space);
-+  return std::make_unique<CnNdlRenderer>(std::move(fallback), media_task_runner, video_renderer_sink, media_log_);
++  auto fallback = fallback_->CreateRenderer(
++      media_task_runner, worker_task_runner, audio_renderer_sink,
++      video_renderer_sink, std::move(request_overlay_info_cb),
++      target_color_space);
++  return std::make_unique<CnNdlRenderer>(std::move(fallback), media_task_runner,
++                                         video_renderer_sink, media_log_,
++                                         pcm_only_);
 +}
 +
 +}  // namespace content
 diff --git a/src/content/renderer/media/cn_ndl_renderer.h b/src/content/renderer/media/cn_ndl_renderer.h
 new file mode 100644
-index 000000000..f1315d7fc
 --- /dev/null
 +++ b/src/content/renderer/media/cn_ndl_renderer.h
-@@ -0,0 +1,42 @@
-+// chromium-native (patch 0023): hardware video on the LG TV through the app's launcher (bin/run = cnrun), which
-+// drives LG's NDL DirectMedia.
+@@ -0,0 +1,55 @@
++// Copyright 2026 The WebOS Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// chromium-native (patch 0023): hardware video on the LG TV through the app's
++// launcher (bin/run = cnrun), which drives LG's NDL DirectMedia.
 +#ifndef CONTENT_RENDERER_MEDIA_CN_NDL_RENDERER_H_
 +#define CONTENT_RENDERER_MEDIA_CN_NDL_RENDERER_H_
 +
 +#include <memory>
 +
 +#include "base/memory/raw_ptr.h"
++#include "base/memory/ref_counted.h"
++#include "base/memory/scoped_refptr.h"
 +#include "media/base/renderer_factory.h"
 +
 +namespace media {
@@ -622,11 +978,17 @@ index 000000000..f1315d7fc
 +
 +namespace content {
 +
-+// Wraps the normal RendererImplFactory. Each renderer it makes uses the hardware path when the stream suits it
-+// (H.264/HEVC/VP9/AV1 video, clear, launcher socket reachable) and otherwise behaves exactly like RendererImpl.
++// Wraps the normal RendererImplFactory. Each renderer it makes uses the
++// hardware path when the stream suits it (H.264/HEVC/VP9/AV1 video, clear,
++// launcher socket reachable) and otherwise behaves exactly like RendererImpl.
 +class CnNdlRendererFactory : public media::RendererFactory {
 + public:
-+  CnNdlRendererFactory(std::unique_ptr<media::RendererFactory> fallback, media::MediaLog* media_log);
++  // Shared by the renderers of one player, on the media thread: the sound has
++  // been played at another speed than 1, so it is decoded here.
++  using PcmOnly = base::RefCountedData<bool>;
++
++  CnNdlRendererFactory(std::unique_ptr<media::RendererFactory> fallback,
++                       media::MediaLog* media_log);
 +  ~CnNdlRendererFactory() override;
 +
 +  // True when the launcher exported $CN_MEDIA_SOCK.
@@ -643,25 +1005,24 @@ index 000000000..f1315d7fc
 + private:
 +  std::unique_ptr<media::RendererFactory> fallback_;
 +  raw_ptr<media::MediaLog> media_log_;
++  const scoped_refptr<PcmOnly> pcm_only_;
 +};
 +
 +}  // namespace content
 +
 +#endif  // CONTENT_RENDERER_MEDIA_CN_NDL_RENDERER_H_
 diff --git a/src/content/renderer/media/media_factory.cc b/src/content/renderer/media/media_factory.cc
-index 5a519aad3..6cf9353bf 100644
 --- a/src/content/renderer/media/media_factory.cc
 +++ b/src/content/renderer/media/media_factory.cc
-@@ -4,6 +4,8 @@
- 
- #include "content/renderer/media/media_factory.h"
- 
+@@ -34,6 +34,7 @@
+ #include "content/public/renderer/key_system_support.h"
+ #include "content/public/renderer/render_frame_media_playback_options.h"
+ #include "content/renderer/media/batching_media_log.h"
 +#include "content/renderer/media/cn_ndl_renderer.h"
-+
- #include <memory>
- #include <string>
- #include <tuple>
-@@ -798,8 +800,18 @@ MediaFactory::CreateRendererFactorySelector(
+ #include "content/renderer/media/inspector_media_event_handler.h"
+ #include "content/renderer/media/media_interface_factory.h"
+ #include "content/renderer/media/render_media_event_handler.h"
+@@ -701,8 +702,18 @@ MediaFactory::CreateRendererFactorySelector(
      is_base_renderer_factory_set = true;
      auto renderer_impl_factory = CreateRendererImplFactory(
          player_id, media_log, decoder_factory, render_thread, render_frame_);
@@ -682,3 +1043,50 @@ index 5a519aad3..6cf9353bf 100644
    }
  
    return factory_selector;
+diff --git a/src/media/base/supported_types.cc b/src/media/base/supported_types.cc
+--- a/src/media/base/supported_types.cc
++++ b/src/media/base/supported_types.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "media/base/supported_types.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/logging.h"
+@@ -234,6 +237,22 @@ bool IsDecoderHevcProfileSupported(const VideoType& type) {
+     return false;
+   }
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0023): LG's decoder plays HEVC through the NDL
++  // renderer, which is in use when the launcher exported $CN_MEDIA_SOCK
++  // (CnNdlRendererFactory::Enabled). There is no VAAPI, so the profile cache
++  // below never lists HEVC.
++  if (const char* sock = getenv("CN_MEDIA_SOCK"); sock && *sock) {
++    // webOS 4 (CN_NDL_API=old): the old decoder takes only H.264 (patch 0039),
++    // and this build has no software HEVC decoder.
++    if (const char* api = getenv("CN_NDL_API"); api && !strcmp(api, "old")) {
++      return false;
++    }
++    return type.profile == HEVCPROFILE_MAIN ||
++           type.profile == HEVCPROFILE_MAIN10;
++  }
++#endif  // defined(OS_WEBOS)
++
+ #if BUILDFLAG(ENABLE_PLATFORM_HEVC)
+ #if BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT)
+ #if BUILDFLAG(IS_CHROMEOS)
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_surface.cc b/src/ui/ozone/platform/wayland/host/wayland_surface.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_surface.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_surface.cc
+@@ -12,6 +12,7 @@
+ #include <viewporter-client-protocol.h>
+ 
+ #include <algorithm>
++#include <cstdlib>  // chromium-native (patch 0023): getenv
+ #include <memory>
+ #include <utility>
+ 

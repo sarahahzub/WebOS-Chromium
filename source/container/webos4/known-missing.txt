@@ -1,5 +1,5 @@
-# Symbols Chromium Beta 0.0.52 needs that the LG 43UK6360PTE (webOS 4.4.3) lacks: "<version> <name>", "-" = unversioned.
-# A reference matches only with the same version (check-abi.py). From TV Probe 0.1.0 plus that build's needs.txt.
+# Symbols that a webOS 4.4 TV lacks: "<version> <name>", "-" = unversioned. A reference matches only with the same
+# version (check-abi.py).
 - PR_ErrorToName
 - PR_GetError
 - PR_GetErrorText

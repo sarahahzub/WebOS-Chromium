@@ -7,8 +7,7 @@ libraries). So the request opcodes and event order Chromium compiles in are exac
 
 The TV-derived tv-stubs.xml has no <enum> blocks. Enums do not change the wire format, so C enum blocks are copied
 from the openlgtv SDK header of the same name when the generated header lacks them.
-Chromium code that uses a request/event the TV does not have then fails to COMPILE (good: we find it before running
-on the TV) and gets a patch in patches/.
+Chromium code that uses a request or event the TV does not have then fails to compile and gets a patch in patches/.
 """
 import os
 import re

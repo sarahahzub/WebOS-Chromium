@@ -28,6 +28,5 @@ pkey_set
 fcntl64
 statx
 renameat2
-# libwayland 1.20 (2026-11-13): wayland-scanner 1.20+ protocol stubs call it; webOS 8 and older lack it. Objects with
-# it came from ccache entries made before the compat sysroot (its headers come from scanner 1.18; -MMD hides them).
+# libwayland 1.20: the protocol stubs of wayland-scanner 1.20+ call it; webOS 8 and older lack it
 wl_proxy_marshal_flags

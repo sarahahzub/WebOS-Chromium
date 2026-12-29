@@ -1,31 +1,19 @@
 # why: Opt-in, no change with the default args.gn (arm_version 7). For a build for ARMv8 TVs (arm_version = 8, arm_arch =
-# "armv8.2-a"), use the ARMv8 FPU and Cortex-A55 scheduling: arm_fpu and arm_tune are not GN args in M151, and
+# "armv8.2-a"), use the ARMv8 FPU and Cortex-A55 scheduling: arm_fpu and arm_tune are not GN args, and
 # compiler_arm_fpu's -mfpu=neon comes after the cpu_abi flags, so the FPU is set there. Rust has no ARMv8 AArch32 Linux
 # target, so it uses armv7 rather than the ARMv6 "arm-" baseline. With ThinLTO and no optimize_for_size, such a build
 # scored 14 % higher in Speedometer 3 on an LG C1. The build will not run on ARMv7-only TVs.
---- a/src/build/config/compiler_cpu_abi.gn
-+++ b/src/build/config/compiler_cpu_abi.gn
-@@ -82,7 +82,10 @@
-       cpu_abi_cflags += [ "-mfloat-abi=$arm_float_abi" ]
-       cpu_abi_ldflags += [ "-mfloat-abi=$arm_float_abi" ]
-     }
--    if (arm_fpu != "") {
-+    if (arm_version == 8) {
-+      # Cortex-A55 (LG C1) in AArch32. The FPU is in compiler_arm_fpu.
-+      cpu_abi_cflags += [ "-mtune=cortex-a55" ]
-+    } else if (arm_fpu != "") {
-       cpu_abi_cflags += [ "-mfpu=$arm_fpu" ]
-     }
-   }
+diff --git a/src/build/config/compiler/BUILD.gn b/src/build/config/compiler/BUILD.gn
 --- a/src/build/config/compiler/BUILD.gn
 +++ b/src/build/config/compiler/BUILD.gn
-@@ -1611,7 +1611,12 @@
-
+@@ -1710,7 +1710,13 @@ config("rustc_revision") {
+ 
  config("compiler_arm_fpu") {
    if (current_cpu == "arm" && !is_ios) {
 -    cflags = [ "-mfpu=neon" ]
 +    if (arm_version == 8) {
-+      # Cortex-A55 (LG C1) in AArch32, see compiler_cpu_abi.gn.
++      # chromium-native (patch 0056): Cortex-A55 in AArch32, see
++      # compiler_cpu_abi.gn.
 +      cflags = [ "-mfpu=neon-fp-armv8" ]
 +    } else {
 +      cflags = [ "-mfpu=neon" ]
@@ -33,16 +21,46 @@
      if (!arm_use_thumb) {
        cflags += [ "-marm" ]
      }
+diff --git a/src/build/config/compiler_cpu_abi.gn b/src/build/config/compiler_cpu_abi.gn
+--- a/src/build/config/compiler_cpu_abi.gn
++++ b/src/build/config/compiler_cpu_abi.gn
+@@ -82,6 +82,10 @@ if ((is_posix && !is_apple) || is_fuchsia) {
+       "-march=$arm_arch",
+       "-mfloat-abi=$arm_float_abi",
+     ]
++    if (arm_version == 8) {
++      # Cortex-A55 (LG C1) in AArch32. The FPU is in compiler_arm_fpu.
++      cpu_abi_cflags += [ "-mtune=cortex-a55" ]
++    }
+     cpu_abi_ldflags += [
+       "-march=$arm_arch",
+       "-mfloat-abi=$arm_float_abi",
+diff --git a/src/build/config/rust.gni b/src/build/config/rust.gni
 --- a/src/build/config/rust.gni
 +++ b/src/build/config/rust.gni
-@@ -255,7 +255,9 @@
+@@ -242,7 +242,10 @@ if (is_linux || is_chromeos) {
      } else {
        float_suffix = ""
      }
 -    if (arm_arch == "armv7-a" || arm_arch == "armv7") {
-+    # ARMv8 AArch32 (arm_version 8) has no Linux Rust target of its own;
-+    # armv7 is the closest, not the ARMv6 baseline of "arm-".
++    # chromium-native (patch 0056): ARMv8 AArch32 (arm_version 8) has no Linux
++    # Rust target of its own; armv7 is the closest, not the ARMv6 baseline of
++    # "arm-".
 +    if (arm_arch == "armv7-a" || arm_arch == "armv7" || arm_version == 8) {
-       rust_abi_target = "armv7" + vendor + "-linux-gnueabi" + float_suffix
+       # We have no way to inform Rust about the -a suffix, so we end up
+       # targeting armv7 in both cases.
+       #
+@@ -253,7 +256,12 @@ if (is_linux || is_chromeos) {
+       # The thumbv7 vs. armv7 distinction is for legacy reasons and both
+       # targets in fact target Thumb, see:
+       # https://github.com/rust-lang/rust/issues/44722
+-      rust_abi_target = "thumbv7neon-unknown-linux-gnueabi" + float_suffix
++      if (arm_float_abi == "hard") {
++        rust_abi_target = "thumbv7neon-unknown-linux-gnueabihf"
++      } else {
++        # Rust has no softfp thumbv7neon-unknown-linux-gnueabi target.
++        rust_abi_target = "armv7-unknown-linux-gnueabi"
++      }
      } else {
-       rust_abi_target = "arm" + vendor + "-linux-gnueabi" + float_suffix
+       rust_abi_target = "arm-unknown-linux-gnueabi" + float_suffix
+     }

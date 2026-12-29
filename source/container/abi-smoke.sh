@@ -11,7 +11,7 @@ need_builtins
 O=$ART/abi-smoke; rm -rf "$O"; mkdir -p "$O"
 C=$CN/container/smoke/softfp_test.c
 TGT=(--target=arm-linux-gnueabihf -march=armv7-a -mfloat-abi=softfp -mfpu=neon -mthumb --sysroot="$SYSROOT"
-	-fuse-ld=lld -O2 -Wl,-dynamic-linker,"$TV_LOADER")
+	-fuse-ld=lld -O2 "-Wl,-dynamic-linker,$TV_LOADER")
 
 HOST_SYSROOT=$(ls -d "$SRC"/build/linux/debian_*_amd64-sysroot | head -1)
 "$LLVM/clang" --sysroot="$HOST_SYSROOT" -fuse-ld=lld -O2 "$C" -o "$W/host_test" -lm

@@ -15,16 +15,16 @@ T0=$SECONDS
 need_src
 need_sysroot
 need_builtins
-SRC_COMMIT=$(git -C "$REPO" rev-parse HEAD)
+SRC_COMMIT=$(cat "$REPO/.cn-commit" 2>/dev/null || git -C "$REPO" rev-parse HEAD)
 SYSROOT_ID=$($META get "$SNAP/$SYSROOT_SNAP.json" id)
 ARGS_SHA=$(sha256sum "$CN/args.gn" | cut -c1-16)
 PATCH_SHA=$(cat /opt/cn/patches/*.patch 2>/dev/null | sha256sum | cut -c1-16)
 
 # --- restore out dir + decide about ccache
-# OFFICIAL (ThinLTO) builds (2026-10-30): 3/4 of the jobs (memory). ccache stays ON and is saved in the background
-# every 3 minutes: after an eviction/preemption only the last ~3 minutes of compiles are lost.
+# Official (ThinLTO) builds run 3/4 of the jobs, to save memory. The ccache is saved in the background every
+# CCACHE_SAVE_MIN minutes, so a preempted build loses only the last few compiles.
 OFFICIAL=0; grep -q '^is_official_build = true' "$CN/args.gn" && OFFICIAL=1
-# Separate build-dir snapshots per build kind (2026-10-30): dev builds and official size builds would
+# Separate build-dir snapshots per build kind: dev builds and official size builds would
 # otherwise overwrite each other's out-tv and both fall back to a full recompile.
 OUTSNAP=out-tv; [ $OFFICIAL = 1 ] && OUTSNAP=out-tv-official
 OUTSNAP=$OUTSNAP$OUT_SUFFIX
@@ -35,7 +35,7 @@ elif snap_restore $OUTSNAP "$SRC/out"; then
 	o_commit=$($META get "$SNAP/$OUTSNAP.json" src_commit) o_sys=$($META get "$SNAP/$OUTSNAP.json" sysroot_id)
 	o_args=$($META get "$SNAP/$OUTSNAP.json" args_sha)
 	o_done=$($META get "$SNAP/$OUTSNAP.json" complete 0)
-	# 2026-11-01: only a FINISHED out-tv means "small incremental build". A checkpoint of a build that was preempted
+	# only a finished out-tv means "small incremental build". A checkpoint of a build that was preempted
 	# (Modal restarts it with the same input) still has thousands of steps to go: restore ccache and keep saving it
 	# every CCACHE_SAVE_MIN, otherwise each preemption loses everything since the last 30-min checkpoint.
 	if [ "$o_commit" = "$SRC_COMMIT" ] && [ "$o_sys" = "$SYSROOT_ID" ] && [ "$o_args" = "$ARGS_SHA" ] && [ "$o_done" = 1 ]; then
@@ -54,6 +54,31 @@ st restore_s=$((SECONDS - T0)) ccache_restored=$want_ccache
 # --- patches (timestamps kept stable, see apply-patches.py)
 REPO=$REPO W=$W SNAP=$SNAP python3 "$CN/container/apply-patches.py" 2>&1 | tee -a "$LOG"
 
+# --- V8 builtins PGO profiles (needed when is_official_build=true; fetched over HTTPS if absent from src snapshot)
+if [ ! -f "$SRC/v8/tools/builtins-pgo/profiles/x86.profile" ]; then
+	log "fetching V8 builtins PGO profiles"
+	python3 - "$SRC" <<'PY'
+import pathlib, re, sys, urllib.request, urllib.error
+v8 = pathlib.Path(sys.argv[1]) / "v8"
+txt = (v8 / "include/v8-version.h").read_text()
+ver = ".".join(re.search(rf"#define V8_{k} (\d+)", txt).group(1) for k in ("MAJOR_VERSION", "MINOR_VERSION", "BUILD_NUMBER", "PATCH_LEVEL"))
+out = v8 / "tools/builtins-pgo/profiles"
+out.mkdir(parents=True, exist_ok=True)
+base = f"https://storage.googleapis.com/chromium-v8-builtins-pgo/by-version/{ver}"
+for name in ("x86.profile", "x64.profile", "x86-rl.profile", "x64-rl.profile", "meta.json"):
+    try:
+        urllib.request.urlretrieve(f"{base}/{name}", out / name)
+        print(f"downloaded V8 PGO {ver}/{name}", flush=True)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+PY
+fi
+
+# --- function order for the linker (patch 0088); written only when it changed, so an unchanged list relinks nothing
+zstd -q -dc "$CN/orderfile/webos-arm.order.zst" > "$W/webos-arm.order"
+cmp -s "$W/webos-arm.order" "$SRC/chrome/build/webos-arm.order" || cp "$W/webos-arm.order" "$SRC/chrome/build/webos-arm.order"
+
 # --- args + gn
 mkdir -p "$OUT"
 cmp -s "$CN/args.gn" "$OUT/args.gn" || cp "$CN/args.gn" "$OUT/args.gn"
@@ -71,12 +96,13 @@ if [ -n "${CN_FORCE_REBUILD:-}" ]; then
 	done
 	export CCACHE_RECACHE=1
 fi
-# Sysroot glibc lowered (2026-11-04, 2.28 -> 2.24): -MMD does not track sysroot headers, so objects compiled against
+# After a change to an older glibc: -MMD does not track sysroot headers, so objects compiled against
 # the newer headers stay "up to date" and still call functions the older glibc lacks (fcntl64 from the 2.28
 # _FILE_OFFSET_BITS=64 redirect, getentropy, ...). Once per sysroot id, delete every object whose bytes name one of
 # the functions in container/glibc-newer-syms.txt and recompile it without ccache. A false match only costs a recompile.
 symscan() {
 	syms=$(grep -vE '^\s*(#|$)' "$CN/container/glibc-newer-syms.txt" | awk '{print $1}')
+	# shellcheck disable=SC2046  # one -e option per name
 	stale=$(find "$OUT/obj" -name '*.o' -print0 | xargs -0 -r -P "$(nproc)" -n 200 grep -laF $(printf -- '-e %s ' $syms) || true)
 	n=$(printf '%s\n' "$stale" | grep -c . || true)
 	log "sysroot symbol scan: $n objects name a function newer than glibc ${TV_GLIBC_MAX:-?}; deleting them"
@@ -84,7 +110,7 @@ symscan() {
 	printf '%s\n' "$stale" | grep . | xargs -r rm -f || true
 	[ "$n" = 0 ] || export CCACHE_RECACHE=1
 }
-# key = sysroot id + list hash (2026-11-13): a new name in the list also triggers one scan
+# key = sysroot id + list hash: a new name in the list also triggers one scan
 SYMSCAN_KEY=$SYSROOT_ID
 [ -f "$CN/container/glibc-newer-syms.txt" ] && SYMSCAN_KEY=$SYSROOT_ID-$(grep -vE '^\s*(#|$)' "$CN/container/glibc-newer-syms.txt" | sha256sum | cut -c1-12)
 SYMSCAN_SYS=$($META get "$SNAP/$OUTSNAP.json" symscan_sysroot "")
@@ -92,7 +118,7 @@ if [ -f "$CN/container/glibc-newer-syms.txt" ] && [ "$SYMSCAN_SYS" != "$SYMSCAN_
 	symscan
 fi
 SYMSCAN_SYS=$SYMSCAN_KEY
-# 2026-11-13: a clean build (no out dir to scan) with a restored ccache can still get stale objects from ccache
+# A clean build (no out dir to scan) with a restored ccache can still get stale objects from ccache
 # (compiled against older glibc headers, e.g. fcntl64), which then fail at link. On the first failure of a run,
 # scan the objects ninja made, delete the stale ones and try once more (RESCANNED below).
 RESCANNED=0
@@ -102,6 +128,7 @@ grep -q -- "-mfloat-abi=softfp" "$OUT/obj/base/base.ninja" || die "target cflags
 checkpoint() {
 	local t0=$SECONDS
 	wait_ccsaver_idle
+	# shellcheck disable=SC2034  # snap_save (lib.sh) reads it
 	SNAP_TAR_OPTS=()
 	snap_save $OUTSNAP "$SRC/out" tv
 	$META set "$SNAP/$OUTSNAP.json" src_commit="$SRC_COMMIT" sysroot_id="$SYSROOT_ID" args_sha="$ARGS_SHA" patch_sha="$PATCH_SHA" \
@@ -116,13 +143,31 @@ checkpoint() {
 	push_log
 }
 
+# --- optional pre-generated V8 snapshot (from QEMU 10 when host QEMU 6.2 hangs on mksnapshot).
+# Wrapped via /usr/local/bin/qemu-i386-static so ninja runs the edge and records its command hash in .ninja_log.
+if [ -f /vol/mksnap-out/embedded.S ] && [ -f /vol/mksnap-out/snapshot_blob.bin ]; then
+	cat > /usr/local/bin/qemu-i386-static <<'EOF'
+#!/bin/bash
+if [[ "$1" == */mksnapshot || "$1" == "mksnapshot" ]]; then
+	echo "[qemu-wrapper] installing pre-generated V8 snapshot from /vol/mksnap-out" >&2
+	mkdir -p gen/v8
+	cp -f /vol/mksnap-out/embedded.S gen/v8/embedded.S
+	cp -f /vol/mksnap-out/snapshot_blob.bin snapshot_blob.bin
+	exit 0
+fi
+exec /usr/bin/qemu-i386-static "$@"
+EOF
+	chmod 755 /usr/local/bin/qemu-i386-static
+	log "installed /usr/local/bin/qemu-i386-static wrapper for /vol/mksnap-out"
+fi
+
 # --- why would ninja rebuild? (dry run; first reasons go to the log: cache problems show up here)
 WOULD=$(ninja -C "$OUT" -n $TARGETS 2>/dev/null | grep -cE '^\[[0-9]+/[0-9]+\]' || true)
 log "dry run: $WOULD steps would run"
 ninja -C "$OUT" -n -d explain $TARGETS 2>&1 | grep '^ninja explain:' | head -40 | tee -a "$LOG" || true
 st dry_run_steps="$WOULD"
 
-# --- resource sampler (to size the container: are 32 cores / 96 GiB too much?). Every 15 s: memory in use (MemTotal -
+# --- resource sampler (to size the container). Every 15 s: memory in use (MemTotal -
 # MemAvailable) and CPU busy % over the interval; ninja-time peak and average go into the status JSON.
 SAMPLES=$W/samples.txt; : > "$SAMPLES"
 ( read -r _ u n s i w x y z _ < /proc/stat; pb=$((u+n+s+x+y+z)); pt=$((pb+i+w))
@@ -152,7 +197,7 @@ ccache_bg_save() {
 		sync "$SNAP" 2>/dev/null
 }
 # Incremental builds (ccache not restored) never save it: their nearly empty ccache would replace the shared one
-# that the other build kind (dev / official) restores (2026-10-31).
+# that the other build kind (dev / official) restores.
 [ $want_ccache = 1 ] || CCACHE_SAVE_MIN=$((60 * 24 * 365))
 ( while sleep $(( CCACHE_SAVE_MIN * 60 )); do
 	t0=$SECONDS; nice -n 10 bash -c "$(declare -f ccache_bg_save); W=$W SNAP=$SNAP META='$META' BUILD_ID=$BUILD_ID CCACHE_SNAP=$CCACHE_SNAP ccache_bg_save" &&
@@ -162,12 +207,12 @@ CCSAVER=$!
 
 wait_ccsaver_idle() { while pgrep -f "ccache_bg_save" > /dev/null 2>&1; do sleep 2; done; }
 # --- ninja in chunks
-# jobs: CPU+8, no memory cap (2026-10-27: memory is sized in config.env instead)
+# jobs: CPU+8, no memory cap (config.env sizes the memory)
 J=$(( $(nproc) + 8 )); [ $OFFICIAL = 1 ] && J=$(( $(nproc) * 3 / 4 )); [ "${BUILD_JOBS:-}" ] && J=$BUILD_JOBS
 log "ninja jobs: $J"
 st jobs=$J
 DEADLINE=$(( T0 + $(python3 -c "print(int(float('$HOURS') * 3600))") ))
-LOG0=$(wc -l < "$OUT/.ninja_log" 2>/dev/null || echo 0)
+LOG0=$([ -f "$OUT/.ninja_log" ] && wc -l < "$OUT/.ninja_log" || echo 0)
 STEPS_RUN=0
 status=running
 rc=0
@@ -183,7 +228,7 @@ while :; do
 		awk '/^\[[0-9]+\/[0-9]+\]/{n++; if (n % 200 == 0) {print; fflush()}} /^FAILED|error:/{print; fflush()}'
 	rc=${PIPESTATUS[0]}
 	set -e
-	STEPS_RUN=$(( $(wc -l < "$OUT/.ninja_log" 2>/dev/null || echo 0) - LOG0 ))
+	STEPS_RUN=$(( $([ -f "$OUT/.ninja_log" ] && wc -l < "$OUT/.ninja_log" || echo 0) - LOG0 ))
 	if [ $rc -eq 0 ]; then status=done; break; fi
 	if [ $rc -eq 124 ]; then log "chunk time up: checkpoint"; res_stats; checkpoint; continue; fi
 	if [ $RESCANNED = 0 ] && [ $want_ccache = 1 ] && [ -f "$CN/container/glibc-newer-syms.txt" ] && [ -d "$OUT/obj" ]; then

@@ -1,7 +1,6 @@
 # tvabi: the interface of the TV's libraries, as text
 
-The browser links against 76 shared libraries that the sysroot used to copy from a webOS 10.3 TV (`TV-REPLACED.txt`
-of the `sysroot-compat` snapshot of 2026-11-04, without glibc, which comes from Debian). A linker only reads a shared
+The browser links against 76 shared libraries that the sysroot used to copy from a webOS 10.3 TV (without glibc, which comes from Debian). A linker only reads a shared
 library's interface, never its code. Each `<soname>.abi` file here writes that interface down:
 
 - `soname`, `needed`: the library's SONAME and DT_NEEDED entries
@@ -32,5 +31,5 @@ python3 container/tvabi.py extract <sysroot-tv> <list of sonames> container/tvab
 python3 container/tvabi.py mkstubs container/tvabi /tmp/stubs      # must end with "76 match, 0 differ"
 ```
 
-Last checked on 2026-11-12: all 76 stubs match with `tvabi.py check`, and with a separate `readelf` comparison of
-symbols (versions, types, bindings, visibility, sizes), DT_NEEDED, SONAME and version definitions.
+`tvabi.py check` compares the stubs with the TV's libraries: symbols (versions, types, bindings, visibility, sizes),
+DT_NEEDED, SONAME and version definitions.

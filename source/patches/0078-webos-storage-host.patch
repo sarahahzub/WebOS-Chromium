@@ -1,11 +1,11 @@
 # why: The storage service (local storage, IndexedDB, caches) kept a utility process of its own running on the TV
-# (25 MB resident on a 43UR7500). --webos-in-process-storage (run.sh, every memory profile) selects Chromium's
+# (25 MB). --webos-in-process-storage (run.sh, every memory profile) selects Chromium's
 # existing in-process host, the one single-process mode uses, on the browser's IO thread. The database format and
 # the renderers stay the same; a crash in the storage service now closes the browser.
 diff --git a/src/content/browser/storage_partition_impl.cc b/src/content/browser/storage_partition_impl.cc
 --- a/src/content/browser/storage_partition_impl.cc
 +++ b/src/content/browser/storage_partition_impl.cc
-@@ -244,12 +244,16 @@
+@@ -242,12 +242,15 @@ mojo::Remote<storage::mojom::StorageService>& GetStorageServiceRemote() {
          GetContentClient()
              ->browser()
              ->GetSandboxedStorageServiceDataDirectory();
@@ -23,8 +23,7 @@ diff --git a/src/content/browser/storage_partition_impl.cc b/src/content/browser
 +    // Renderers still run separately. media.opts "storage=separate" opts out.
 +    in_process |= command_line->HasSwitch("webos-in-process-storage");
 +#endif
-+    const bool oop_storage_enabled =
-+        !sandboxed_data_dir.empty() && !in_process;
++    const bool oop_storage_enabled = !sandboxed_data_dir.empty() && !in_process;
      if (oop_storage_enabled) {
        DCHECK(sandboxed_data_dir.IsAbsolute())
            << "Storage Service data directory must be an absolute path, but \""

@@ -25,18 +25,17 @@ copied into `container/nss/patches/`:
 
 NSPR isn't patched (buildroot has no patches for it), and we don't add patches of our own to either.
 
-`container/build-nss.sh` is an older way to build the same thing from buildroot itself (`BUILDROOT_COMMIT` in
-`config.env`). We don't use it for releases.
-
 ## What ships
 
-Only these ten files go into `<app>/lib` (the list is `container/nss/ship-list.txt`):
+Only these nine files go into `<app>/lib` (the list is `container/nss/ship-list.txt`), without their symbol tables and
+debug data:
 
-`libnss3.so`, `libnssutil3.so`, `libsmime3.so`, `libssl3.so`, `libsoftokn3.so`, `libfreebl3.so`, `libnssckbi.so`,
+`libnss3.so`, `libnssutil3.so`, `libsmime3.so`, `libsoftokn3.so`, `libfreebl3.so`, `libnssckbi.so`,
 `libnspr4.so`, `libplc4.so`, `libplds4.so`
 
-Nothing from the SDK's glibc or toolchain ships. `libfreeblpriv3.so` isn't needed: this NSS build has no
-FREEBL_LOWHASH variant, so `libsoftokn3.so` loads `libfreebl3.so`.
+The browser has its own TLS, so NSS's `libssl3.so` isn't needed. Nothing from the SDK's glibc or toolchain ships.
+`libfreeblpriv3.so` isn't needed: this NSS build has no FREEBL_LOWHASH variant, so `libsoftokn3.so` loads
+`libfreebl3.so`.
 
 ## Licences
 

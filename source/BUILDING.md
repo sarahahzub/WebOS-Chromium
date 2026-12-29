@@ -13,13 +13,13 @@ any Ubuntu 22.04 container that uses the same paths.
 ## What you need
 
 - A Modal account and the `modal` CLI (`pip install modal`, then `modal setup`). Create the Volume once with
-  `modal volume create --version=2 chromium-webos`, or pick your own name and put it in `config.env`
+  `modal volume create --version=2 chromium-webos-159`, or pick your own name and put it in `config.env`
   (`MODAL_VOLUME`).
 - For NSS (step 4) and the app (steps 6 and 7), a Linux machine, x86-64 or arm64, with glibc 2.36 or newer. The
   SDK's compiler needs that, so Ubuntu 24.04 works and 22.04 doesn't. A plain `ubuntu:24.04` container is enough.
   Install `curl zstd make gcc g++ python3 python3-pil dpkg-dev binutils-arm-linux-gnueabi libwayland-dev file patch
   xz-utils` and [zig 0.13.0](https://ziglang.org/download/) (`ZIG=/path/to/zig`). It needs about 3 GB of disk.
-- Money for Modal. Steps 1 to 3 cost well under $1. The first browser build (step 5) is a full Chromium build: a
+- Modal credit. Steps 1 to 3 cost well under $1. The first browser build (step 5) is a full Chromium build: a
   few hours on 64 cores, roughly $15 to $30. Later builds reuse its compile cache and take minutes.
 
 ## Paths inside the containers
@@ -36,13 +36,13 @@ Keep these paths: ninja and ccache remember absolute paths.
 
 Run them from this folder.
 
-1. `modal run modalapp/build.py::setup_source` downloads chromium151 at the pinned commit with Chromium's clang, Rust
+1. `modal run modalapp/build.py::setup_source` downloads Chromium 159 (nevaoss/chromium) at the pinned commit with Chromium's clang, Rust
    and node, and Chromium's Android arm32 PGO profile (227 MB, used by `args.gn`), and saves it as the snapshot `src`
-   (about 6 GB). A `src` snapshot from before the PGO profile needs this step once more.
+   (about 6 GB).
 2. `modal run modalapp/build.py::build_sysroot`, then `modal run modalapp/build.py::build_sysroot_compat`, make the
    target sysroot: Ubuntu 22.04 packages at the versions in `container/sysroot-pinned.txt` (from Launchpad, sha256
    checked), the stub libraries from `container/tvabi/`, and glibc 2.24 from Debian. With the old glibc, one build
-   runs on webOS 4.4 and newer.
+   runs on webOS 4.4 and newer, and with the libraries of step 7 also on webOS 3.4 to 4.3.
 3. `modal run modalapp/build.py::build_builtins` builds compiler-rt for ARMv7 softfp.
 4. NSS and NSPR for webOS 4, which ships without them (see `NOTICE-nss.md`). This runs on your own machine:
    `bash container/build-nss-sdk.sh`. It uploads `artifacts/<id>/nss.tar.zst` to the Volume. With `NSS_UPLOAD=0` it
@@ -51,14 +51,29 @@ Run them from this folder.
    builds in chunks, saving a checkpoint after each one. If it runs out of time, run the same command again and it
    continues. At the end it checks every binary with `container/check-abi.py` and writes
    `artifacts/<id>/browser.tar.zst`. Download it with
-   `modal volume get chromium-webos artifacts/<id>/browser.tar.zst .`
+   `modal volume get chromium-webos-159 artifacts/<id>/browser.tar.zst .`
 6. The launcher: `cd package/launcher && OUT=/tmp/cnrun sh build.sh`.
-7. The IPK, with absolute paths. For the normal app (`org.nativechromium.browser`):
+7. The IPK, with absolute paths. For the normal app (`io.github.sarahahzub.chromium`):
 
    ```sh
    python3 package/mkipk.py --browser $PWD/browser.tar.zst --version VERSION --launcher /tmp/cnrun \
-       --requires "glibc=2.24,webos=webOS 4.4" --lib-dir NSS_LIB_DIR --out OUTDIR
+       --lib-dir NSS_LIB_DIR --old-tv-libs OLD_LIB_DIR --out OUTDIR
    ```
+   One package runs on webOS 3.4 and newer. `tools/legacy/build-libs.sh OLD_LIB_DIR` builds the four libraries that TVs
+   before webOS 4.4 lack (once; an empty folder). They go into `lib/old-tv`, and `run.sh` uses them only on those TVs.
+   `mkipk.py` also puts the relocation tables of the programs next to each other, which the old loader needs. For a
+   package for webOS 4.4 and newer only, give `--requires "glibc=2.24,webos=webOS 4.4"` instead of `--old-tv-libs`.
+
+   For a release add `--tight`: the same gzip format from `pigz -11`, 2 % smaller, about ten minutes.
+   It needs `arm-linux-gnueabi-strip`, like the launcher. Built-in pages a TV never shows stay out of the package; the
+   list with the reasons is in `mkipk.py`.
+
+   While `run.sh` prepares the start, the launcher already reads what the browser needs first (`READ-AHEAD` in
+   `package/launcher/cnrun.c`; `readahead=off` in `media.opts` turns it off). It follows a list of what a start reads, and
+   that list fits only the build it was recorded with. Without one nothing is read ahead. Put the unpacked app folder
+   on an ext4 image, mount that, record a start from there on a Linux PC (as root) and pack again with
+   `--readahead LIST`:
+   `python3 tools/readahead/record.py APP_DIR LIST -- COMMAND_THAT_STARTS_AND_ENDS_THE_APP`.
 
    For the Beta app (`org.nativechromium.browser.beta`, installs next to the normal one):
    `sh tools/beta/mkbeta.sh $PWD/browser.tar.zst VERSION /tmp/cnrun OUTDIR "glibc=2.24,webos=webOS 4.4" NSS_LIB_DIR`
@@ -69,3 +84,10 @@ Run them from this folder.
 
 `container/tvabi/README.md` says how the `.abi` files were made from a TV's libraries and how the stubs are checked
 against them. Nothing else in the build reads TV files.
+
+## Prepared V8 snapshot
+
+`mksnapshot` is a 32-bit program that hangs under the QEMU 6.2 of the build machine. If the volume has
+`mksnap-out/embedded.S` and `mksnap-out/snapshot_blob.bin` (made once with QEMU 10), `container/build.sh` uses those
+two files instead of running it. They belong to one V8 version and one set of V8 build arguments: make them again, or
+delete the folder, after changing either.

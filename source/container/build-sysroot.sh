@@ -6,7 +6,7 @@
 #   4. replace every shared library that the TV also has with the TV's own file
 #   5. TV-only libraries + webOS headers (luna-service2, pbnjson, wayland-webos) from the openlgtv SDK, with .pc files
 #   6. lists for later checks: TV-SONAMES.txt, TV-REPLACED.txt, NOT-ON-TV.txt
-#   7. softfp guard: no static object/archive with the hard-float tag may remain (found 2026-10-27)
+#   7. softfp guard: no static object/archive with the hard-float tag may remain
 #
 # SYSROOT_SOURCE=public (config.env; for builders without a TV): no TV files at all. Step 1 is skipped, step 2 takes
 # the exact package versions of container/sysroot-pinned.txt from Launchpad (sha256-checked), and every library that
@@ -36,62 +36,62 @@ pinned_get() {
 }
 
 if [ "$SOURCE" = public ]; then
-log "public sysroot: no TV files; stubs from container/tvabi"
-command -v arm-linux-gnueabi-as > /dev/null || { apt-get update -qq && apt-get install -y -qq --no-install-recommends binutils-arm-linux-gnueabi > /dev/null; } ||
-	die "cannot install binutils-arm-linux-gnueabi (needed for the stub libraries)"
-python3 "$CN/container/tvabi.py" mkstubs "$CN/container/tvabi" "$W/stubs" | tee -a "$LOG" | tail -1
-[ "${PIPESTATUS[0]}" -eq 0 ] || die "stub libraries do not match container/tvabi (see the log)"
+	log "public sysroot: no TV files; stubs from container/tvabi"
+	command -v arm-linux-gnueabi-as > /dev/null || { apt-get update -qq && apt-get install -y -qq --no-install-recommends binutils-arm-linux-gnueabi > /dev/null; } ||
+		die "cannot install binutils-arm-linux-gnueabi (needed for the stub libraries)"
+	python3 "$CN/container/tvabi.py" mkstubs "$CN/container/tvabi" "$W/stubs" | tee -a "$LOG" | tail -1
+	[ "${PIPESTATUS[0]}" -eq 0 ] || die "stub libraries do not match container/tvabi (see the log)"
 else
-# 1. TV rootfs (LG proprietary: stays on the Volume and in this container only)
-BUILD_ID=$BUILD_ID-tvcheck bash "$CN/container/tvdata-check.sh" || die "TV data check failed"
-log "unpack TV rootfs"
-# -ig: skip what a container cannot create (device nodes); messages go to the log
-unsquashfs -q -n -no-xattrs -ig -d "$T" "$TVD/rootfs.sqfs" >> "$LOG" 2>&1 || log "unsquashfs exit $? (see messages above)"
-[ -f "$T/lib/libc.so.6" ] || [ -f "$T/usr/lib/libc.so.6" ] || die "TV rootfs did not unpack (no libc.so.6)"
-mkdir -p "$W/apps"
-tar -C "$W/apps" -xf "$TVD/apps.tar" overlay/bsppart/bsp/usr
-cp -a "$W/apps/overlay/bsppart/bsp/usr/." "$T/usr/"          # bsp layer wins, like on the TV
-rm -rf "$W/apps"
-strings "$T/lib/libc.so.6" 2>/dev/null | grep -m1 "GNU C Library" | tee -a "$LOG" || true
+	# 1. TV rootfs (LG proprietary: stays on the Volume and in this container only)
+	BUILD_ID=$BUILD_ID-tvcheck bash "$CN/container/tvdata-check.sh" || die "TV data check failed"
+	log "unpack TV rootfs"
+	# -ig: skip what a container cannot create (device nodes); messages go to the log
+	unsquashfs -q -n -no-xattrs -ig -d "$T" "$TVD/rootfs.sqfs" >> "$LOG" 2>&1 || log "unsquashfs exit $? (see messages above)"
+	[ -f "$T/lib/libc.so.6" ] || [ -f "$T/usr/lib/libc.so.6" ] || die "TV rootfs did not unpack (no libc.so.6)"
+	mkdir -p "$W/apps"
+	tar -C "$W/apps" -xf "$TVD/apps.tar" overlay/bsppart/bsp/usr
+	cp -a "$W/apps/overlay/bsppart/bsp/usr/." "$T/usr/"          # bsp layer wins, like on the TV
+	rm -rf "$W/apps"
+	strings "$T/lib/libc.so.6" 2>/dev/null | grep -m1 "GNU C Library" | tee -a "$LOG" || true
 fi
 
 # 2. Ubuntu jammy armhf packages
 if [ "$SOURCE" = public ]; then
-log "pinned jammy armhf packages (sysroot-pinned.txt)"
-D=$W/debs; rm -rf "$D"
-pinned_get armhf "$D"
-n=0
-for deb in "$D"/*_armhf.deb "$D"/*_all.deb; do
-	[ -f "$deb" ] || continue
-	dpkg -x "$deb" "$S"; n=$((n + 1))
-done
-log "unpacked $n packages"
-ls "$D" | grep '\.deb$' | sed 's/_armhf.deb$//; s/_all.deb$//' > "$S/PACKAGES.txt"   # Launchpad names: no epochs
-rm -rf "$D"
+	log "pinned jammy armhf packages (sysroot-pinned.txt)"
+	D=$W/debs; rm -rf "$D"
+	pinned_get armhf "$D"
+	n=0
+	for deb in "$D"/*_armhf.deb "$D"/*_all.deb; do
+		[ -f "$deb" ] || continue
+		dpkg -x "$deb" "$S"; n=$((n + 1))
+	done
+	log "unpacked $n packages"
+	ls "$D" | grep '\.deb$' | sed 's/_armhf.deb$//; s/_all.deb$//' > "$S/PACKAGES.txt"   # Launchpad names: no epochs
+	rm -rf "$D"
 else
-log "download jammy armhf packages"
-sed -i 's/^deb http/deb [arch=amd64] http/' /etc/apt/sources.list
-cat > /etc/apt/sources.list.d/armhf.list <<'EOF'
+	log "download jammy armhf packages"
+	sed -i 's/^deb http/deb [arch=amd64] http/' /etc/apt/sources.list
+	cat > /etc/apt/sources.list.d/armhf.list <<'EOF'
 deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports jammy main universe
 deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports jammy-updates main universe
 EOF
-dpkg --add-architecture armhf
-apt-get update -qq
-PKGS=$(grep -v '^\s*#' "$CN/container/sysroot-packages.txt" | awk 'NF{print $1":armhf"}')
-D=$W/debs; rm -rf "$D"; mkdir -p "$D/partial"
-apt-get -y -qq --no-install-recommends --download-only -o Dir::Cache::archives="$D" install $PKGS
-n=0
-for deb in "$D"/*_armhf.deb "$D"/*_all.deb; do
-	[ -f "$deb" ] || continue
-	dpkg -x "$deb" "$S"; n=$((n + 1))
-done
-log "unpacked $n packages"
-ls "$D" | sed 's/_armhf.deb$//; s/_all.deb$//' > "$S/PACKAGES.txt"
-rm -rf "$D"
+	dpkg --add-architecture armhf
+	apt-get update -qq
+	PKGS=$(grep -v '^\s*#' "$CN/container/sysroot-packages.txt" | awk 'NF{print $1":armhf"}')
+	D=$W/debs; rm -rf "$D"; mkdir -p "$D/partial"
+	apt-get -y -qq --no-install-recommends --download-only -o Dir::Cache::archives="$D" install $PKGS
+	n=0
+	for deb in "$D"/*_armhf.deb "$D"/*_all.deb; do
+		[ -f "$deb" ] || continue
+		dpkg -x "$deb" "$S"; n=$((n + 1))
+	done
+	log "unpacked $n packages"
+	ls "$D" | sed 's/_armhf.deb$//; s/_all.deb$//' > "$S/PACKAGES.txt"
+	rm -rf "$D"
 fi
 
 # 2b. Ubuntu's armhf crt*.o, libc_nonshared.a and libgcc.a are HARD-float: linking them marks every binary
-# hard-float (abi-smoke run 20261027T032136Z). Replace them with the same glibc 2.35 / gcc 12 objects from the
+# hard-float. Replace them with the same glibc 2.35 / gcc 12 objects from the
 # soft-float "armel" cross packages (no Tag_ABI_VFP_args = base AAPCS, which is what softfp code calls).
 log "soft-float crt/libc_nonshared/libgcc from jammy armel cross packages"
 AE=$W/armel; rm -rf "$AE"; mkdir -p "$AE/debs"
@@ -131,11 +131,11 @@ EOF
 
 # 4. replace libraries with the TV's own files, glibc included (same 2.35, but the TV's are softfp)
 if [ "$SOURCE" = public ]; then
-# public: the same libraries are replaced (those whose SONAME the TV has, by TV-SONAMES.txt), with a stub from
-# container/tvabi, or for glibc with the jammy armel cross copy. Same lists as the TV mode.
-log "replace libraries with stubs (container/tvabi) and armel glibc"
-cp "$CN/container/tvabi/TV-SONAMES.txt" "$S/TV-SONAMES.txt"
-python3 - "$S" "$W/stubs" "$AE/x/usr/arm-linux-gnueabi/lib" "$ML" "$CN/container/tvabi.py" <<'EOF' | tee -a "$LOG"
+	# public: the same libraries are replaced (those whose SONAME the TV has, by TV-SONAMES.txt), with a stub from
+	# container/tvabi, or for glibc with the jammy armel cross copy. Same lists as the TV mode.
+	log "replace libraries with stubs (container/tvabi) and armel glibc"
+	cp "$CN/container/tvabi/TV-SONAMES.txt" "$S/TV-SONAMES.txt"
+	python3 - "$S" "$W/stubs" "$AE/x/usr/arm-linux-gnueabi/lib" "$ML" "$CN/container/tvabi.py" <<'EOF' | tee -a "$LOG"
 import hashlib, importlib.util, os, shutil, sys
 S, STUBS, GLIBC_DIR, ML, TVABI = sys.argv[1:6]
 spec = importlib.util.spec_from_file_location("tvabi", TVABI); tvabi = importlib.util.module_from_spec(spec)
@@ -174,10 +174,10 @@ open(os.path.join(S, ".stubs-used"), "w").write("\n".join(sorted(used)) + "\n")
 print(f"replaced {len(replaced)} libraries ({len(used)} stubs, {len(replaced) - len(used)} armel glibc); "
       f"{len(missing)} not on the TV (must not be linked): " + " ".join(missing[:40]))
 EOF
-[ "${PIPESTATUS[0]}" -eq 0 ] || die "library replacement failed"
+	[ "${PIPESTATUS[0]}" -eq 0 ] || die "library replacement failed"
 else
-log "replace libraries with the TV's"
-python3 - "$S" "$T" "$ML" <<'EOF' | tee -a "$LOG"
+	log "replace libraries with the TV's"
+	python3 - "$S" "$T" "$ML" <<'EOF' | tee -a "$LOG"
 import hashlib, os, re, shutil, subprocess, sys
 S, T, ML = sys.argv[1:4]
 GLIBC = re.compile(r"^(ld-linux.*|libc|libm|libmvec|libpthread|libdl|librt|libresolv|libutil|libanl|libBrokenLocale|"
@@ -289,33 +289,33 @@ rm -rf "$W"/arm-webos-linux-gnueabi_sdk-buildroot* "$T"
 # leftovers) are removed so nothing can link them by accident.
 log "softfp guard"
 if [ "$SOURCE" = public ]; then
-# public: the same files as the Beta sysroot (container/sysroot-hardfloat-removed.txt). The TV-mode loop below is not
-# deterministic: under pipefail, `readelf | grep -q` fails when grep stops early (SIGPIPE on big archives), so some
-# hard-float archives are kept at random. Kept archives are never linked (the .so next to them wins), but the list
-# keeps the public sysroot identical. Core objects are checked without a pipe.
-bad=0
-while IFS= read -r f; do
-	a=$(readelf -A "$f" 2>/dev/null || true)
-	case "$a" in *"Tag_ABI_VFP_args: VFP registers"*) log "HARD-FLOAT core object: $f"; bad=1 ;; esac
-done < <(find "$S" -type f \( -name 'crt*.o' -o -name libc_nonshared.a -o -name libgcc.a -o -name libgcc_eh.a -o -name libc.a -o -name libm.a \))
-[ $bad -eq 0 ] || die "hard-float core objects remain in the sysroot"
-cp "$CN/container/sysroot-hardfloat-removed.txt" "$S/HARDFLOAT-REMOVED.txt"
-while IFS= read -r f; do
-	[ -n "$f" ] || continue
-	[ -f "$S$f" ] || die "listed hard-float archive not in the sysroot: $f"
-	rm -f "$S$f"
-done < "$S/HARDFLOAT-REMOVED.txt"
+	# public: the files in container/sysroot-hardfloat-removed.txt. The TV-mode loop below is not
+	# deterministic: under pipefail, `readelf | grep -q` fails when grep stops early (SIGPIPE on big archives), so some
+	# hard-float archives are kept at random. Kept archives are never linked (the .so next to them wins), but the list
+	# keeps the public sysroot identical. Core objects are checked without a pipe.
+	bad=0
+	while IFS= read -r f; do
+		a=$(readelf -A "$f" 2>/dev/null || true)
+		case "$a" in *"Tag_ABI_VFP_args: VFP registers"*) log "HARD-FLOAT core object: $f"; bad=1 ;; esac
+	done < <(find "$S" -type f \( -name 'crt*.o' -o -name libc_nonshared.a -o -name libgcc.a -o -name libgcc_eh.a -o -name libc.a -o -name libm.a \))
+	[ $bad -eq 0 ] || die "hard-float core objects remain in the sysroot"
+	cp "$CN/container/sysroot-hardfloat-removed.txt" "$S/HARDFLOAT-REMOVED.txt"
+	while IFS= read -r f; do
+		[ -n "$f" ] || continue
+		[ -f "$S$f" ] || die "listed hard-float archive not in the sysroot: $f"
+		rm -f "$S$f"
+	done < "$S/HARDFLOAT-REMOVED.txt"
 else
-: > "$S/HARDFLOAT-REMOVED.txt"
-bad=0
-while IFS= read -r f; do
-	readelf -A "$f" 2>/dev/null | grep -q 'Tag_ABI_VFP_args: VFP registers' || continue
-	case "$(basename "$f")" in
-	crt*.o|libc_nonshared.a|libgcc.a|libgcc_eh.a|libc.a|libm.a) log "HARD-FLOAT core object: $f"; bad=1 ;;
-	*) echo "${f#$S}" >> "$S/HARDFLOAT-REMOVED.txt"; rm -f "$f" ;;
-	esac
-done < <(find "$S" -type f \( -name '*.o' -o -name '*.a' \))
-[ $bad -eq 0 ] || die "hard-float core objects remain in the sysroot"
+	: > "$S/HARDFLOAT-REMOVED.txt"
+	bad=0
+	while IFS= read -r f; do
+		readelf -A "$f" 2>/dev/null | grep -q 'Tag_ABI_VFP_args: VFP registers' || continue
+		case "$(basename "$f")" in
+		crt*.o|libc_nonshared.a|libgcc.a|libgcc_eh.a|libc.a|libm.a) log "HARD-FLOAT core object: $f"; bad=1 ;;
+		*) echo "${f#$S}" >> "$S/HARDFLOAT-REMOVED.txt"; rm -f "$f" ;;
+		esac
+	done < <(find "$S" -type f \( -name '*.o' -o -name '*.a' \))
+	[ $bad -eq 0 ] || die "hard-float core objects remain in the sysroot"
 fi
 log "removed $(grep -c . "$S/HARDFLOAT-REMOVED.txt" || true) hard-float static archives (HARDFLOAT-REMOVED.txt)"
 grep -q "^libc.so.6 " "$S/TV-REPLACED.txt" || die "libc.so.6 was not replaced with the TV's"

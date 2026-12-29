@@ -9,7 +9,7 @@ makes the IPK and its build provenance attestation. Edit this script, not varian
 import os
 import sys
 
-PARTS = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+PARTS = int(sys.argv[1]) if len(sys.argv) > 1 else 8
 B = "/home/runner/cnci"
 OUTSNAP = "out-tv-official-compat"
 OUTPATHS = f"{B}/vol/snap/{OUTSNAP}.tar.zst\\n{B}/vol/snap/{OUTSNAP}.json\\n{B}/vol/snap/patch-state.json"
@@ -146,6 +146,8 @@ package = f"""  package:
         with: {{ name: "browser-${{{{ inputs.variant }}}}", path: browser }}
       - uses: actions/download-artifact@v4
         with: {{ name: launcher, path: launcher }}
+      - uses: actions/download-artifact@v4
+        with: {{ name: old-tv-libs, path: old-tv-libs }}
       - name: Make the IPK (package/mkipk.py)
         run: bash ci/package.sh "${{{{ inputs.variant }}}}" "${{{{ inputs.version }}}}" "${{{{ inputs.source_repo }}}}" "${{{{ inputs.sha }}}}"
       - name: Build provenance attestation

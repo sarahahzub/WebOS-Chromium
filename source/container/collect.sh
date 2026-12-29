@@ -17,28 +17,31 @@ cd "$OUT"
 for f in $FILES; do
 	for g in $f; do [ -e "$g" ] && cp -a "$g" "$B/" ; done
 done
+# names of the resources in the .pak files: the IPK leaves out built-in pages a TV never shows (package/mkipk.py)
+python3 "$CN/container/resource-names.py" "$OUT" > "$B/resource-names.txt"
+log "resource names: $(wc -l < "$B/resource-names.txt")"
 find "$B" -type f | sed "s|^$B/||" | sort > "$O/files.txt"
-# Symbol table of the unstripped chrome (2026-10-31): the IPK's chrome is stripped, so crash stacks on the TV show
+# Symbol table of the unstripped chrome: the IPK's chrome is stripped, so crash stacks on the TV show
 # only offsets (chrome+0x...). chrome.syms.zst maps them back to function names (tools/symbolize.py).
 if [ -f "$OUT/chrome" ]; then
 	"$LLVM/llvm-nm" -n -C --defined-only "$OUT/chrome" 2>/dev/null | zstd -T0 -10 -q -o "$O/chrome.syms.zst" || true
 	log "chrome symbols: $(stat -c %s "$O/chrome.syms.zst" 2>/dev/null || echo none) bytes"
 fi
 log "collected $(wc -l < "$O/files.txt") files, $(du -sh "$B" | cut -f1)"
-for e in $(find "$B" -type f); do
+while IFS= read -r e; do
 	head -c4 "$e" | grep -q ELF && "$LLVM/llvm-strip" --strip-unneeded "$e" 2>/dev/null || true
-done
+done < <(find "$B" -type f)
 # compat build: the browser must not need libwayland 1.20+ (webOS 8 and older)
 if [ "${VARIANT:-main}" = compat ] && "$LLVM/llvm-nm" -D "$B/chrome" 2>/dev/null | grep -q wl_proxy_marshal_flags; then
 	die "compat chrome still needs wl_proxy_marshal_flags (libwayland 1.20+)"
 fi
 # every build: wl_egl_window_* are found at run time (patch 0019, cn_wayland_egl.c); the file name differs per TV
 if "$LLVM/llvm-readelf" -d "$B/chrome" 2>/dev/null | grep -q "libwayland-egl"; then
-	die "chrome still needs libwayland-egl by name (an LG C1 has no libwayland-egl.so.1; patch 0019)"
+	die "chrome still needs libwayland-egl by name (some TVs have no libwayland-egl.so.1; patch 0019)"
 fi
-# the NSS and NSPR libraries ship in <app>/lib (mkbeta --lib-dir), not in this tree: check against the newest build_nss artifact
+# the NSS and NSPR libraries ship in <app>/lib (mkipk.py --lib-dir), not in this tree: check against the newest nss.tar.zst
 NSS_TAR=$(ls -t "$ART"/*/nss.tar.zst 2>/dev/null | head -1 || true)
-[ -n "$NSS_TAR" ] || die "no nss.tar.zst under $ART: run build_nss first"
+[ -n "$NSS_TAR" ] || die "no nss.tar.zst under $ART: run container/build-nss-sdk.sh first"
 NSSD=$W/nss-check; rm -rf "$NSSD"; mkdir -p "$NSSD"
 zstd -dc "$NSS_TAR" | tar -C "$NSSD" -xf - lib
 log "check-abi: NSS/NSPR shipped set from $NSS_TAR"

@@ -1,12 +1,13 @@
 #!/bin/bash
 # lib.sh: shared paths and helpers, sourced by every script that runs inside a Modal container.
+# shellcheck disable=SC2034  # the scripts that source this file use the variables
 # Paths never change: ninja and ccache remember absolute paths, so a restored snapshot must land at the same place.
 set -euo pipefail
 
 CN=/opt/cn                      # config.env, args.gn, container/, patches/ (added by modalapp/build.py)
 VOL=/vol                        # the Modal Volume (persistent)
 W=/work                         # local SSD of this container (gone when the function ends)
-REPO=$W/c151                    # git checkout of webOS-ports/chromium151 (repo root)
+REPO=$W/c159                    # checkout of nevaoss/chromium (Chromium 159) + DEPS
 SRC=$REPO/src                   # Chromium "src"
 OUT=$SRC/out/tv                 # build directory
 SYSROOT=$W/sysroot-tv           # target sysroot (args.gn target_sysroot)
@@ -18,8 +19,8 @@ TVD=$VOL/tv                     # TV files (LG proprietary): rootfs.sqfs, apps.t
 mkdir -p "$W" "$SNAP" "$LOGS" "$ART"
 
 set -a; . "$CN/config.env"; set +a
-# Build variants (2026-11-01). VARIANT=compat in config.env: the browser for older TVs (webOS 4.4+, glibc 2.24),
-# linked against a glibc 2.24 sysroot. Its own sysroot, out dir and ccache snapshots, so the main build is untouched.
+# VARIANT=compat in config.env (the released build): linked against a glibc 2.24 sysroot, for webOS 4.4 and newer. Without
+# it: the glibc 2.35 of webOS 10. Each variant has its own sysroot, out dir and ccache snapshots.
 VARIANT=${VARIANT:-main}
 if [ "$VARIANT" = compat ]; then
 	SYSROOT_SNAP=sysroot-compat CCACHE_SNAP=ccache-compat OUT_SUFFIX=-compat
@@ -45,6 +46,7 @@ log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$LOG" >&2; }
 push_log() { cp -f "$LOG" "$LOGS/$BUILD_ID.log" 2>/dev/null || true; sync "$LOGS" 2>/dev/null || true; }
 st() { $META set "$STATUS" "$@"; }                     # st key=value ...  (status file of this run)
 die() { log "ERROR: $*"; st status=failed error="$*"; push_log; exit 1; }
+# shellcheck disable=SC2154  # rc is set in the trap itself
 trap 'rc=$?; [ $rc -ne 0 ] && { st status=failed exit_code=$rc 2>/dev/null; push_log; }; exit $rc' EXIT
 
 st status=running script="$(basename "$0")" started="$(date -u +%FT%TZ)" host_cpus="$(nproc)"
@@ -59,7 +61,7 @@ snap_restore() {
 	log "restored $1 in $((SECONDS - t0)) s"
 }
 
-# snap_save NAME PARENT PATH... [-- TAR_OPTIONS...]: pack PARENT/PATH... as snapshot NAME (atomic replace).
+# snap_save NAME PARENT PATH...: pack PARENT/PATH... as snapshot NAME (atomic replace), with the tar options in SNAP_TAR_OPTS.
 # --format=posix keeps sub-second timestamps, so ninja sees exactly the same file times after a restore.
 snap_save() {
 	local name=$1 parent=$2; shift 2

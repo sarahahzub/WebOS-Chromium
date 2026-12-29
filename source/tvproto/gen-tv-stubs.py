@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Writes tv-stubs.xml: the wayland protocol definitions of the TV's own client libraries for the interfaces the TV's LSM offers and LG's
-open-source (OSE) protocol files do not define (wl_webos_xinput, wl_starfish_output/pointer, text_model_factory and the objects it creates, linux-dmabuf). The definitions
-are read from the TV's files, not from upstream, so the request/event order and argument types match what the TV's clients send.
+"""Writes tv-stubs.xml: the Wayland interfaces that the TV's compositor offers and LG's open-source protocol files (KEPT_XML,
+in this folder) do not define, such as wl_webos_xinput, wl_starfish_output, text_model_factory and linux-dmabuf. They are
+read from the TV's own client libraries, so the order of requests and events and the argument types match the TV.
 
-It must run with the TV's own python3 and libraries (32-bit ctypes layout), on a TV or in a container with a copy of
-its root filesystem: python3 - < gen-tv-stubs.py > tv-stubs.xml
-Interfaces defined by the OSE protocol files in /opt/twin/protocol (KEPT_XML) are skipped; core wayland objects are referenced only.
+It must run with the TV's own python3 and libraries (32-bit ctypes layout), on a TV or in a container with a copy of its
+root filesystem: python3 - < gen-tv-stubs.py > tv-stubs.xml
+Core Wayland objects are only referenced.
 """
 import ctypes as C
 import glob
@@ -40,7 +40,7 @@ class Iface(C.Structure):
 
 def existing_names():
     out = set()
-    for f in [x for x in glob.glob("/opt/twin/protocol/*.xml") if x.rsplit("/", 1)[1] in KEPT_XML]:
+    for f in [x for x in glob.glob(sys.argv[1] + "/*.xml") if x.rsplit("/", 1)[1] in KEPT_XML]:
         out |= set(re.findall(r'<interface name="([^"]+)"', open(f).read()))
     return out
 

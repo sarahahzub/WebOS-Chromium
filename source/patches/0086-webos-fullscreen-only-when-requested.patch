@@ -1,0 +1,90 @@
+# why: Chromium 159 started without tabs, address bar and menu. The TV's compositor reports the state "fullscreen" for
+# any window that covers the screen, and that was taken over as Chromium's own full screen (F11) state, which hides the
+# browser UI. Only take "fullscreen" as full screen when Chromium requested it (F11, menu, a page's
+# requestFullscreen(), --start-fullscreen); otherwise the window is maximized. Full screen survives minimizing.
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.cc b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.cc
+--- a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.cc
++++ b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.cc
+@@ -100,6 +100,7 @@ bool WebosShellSurfaceWrapper::Initialize() {
+ }
+ 
+ void WebosShellSurfaceWrapper::SetMaximized() {
++  fullscreen_requested_ = false;
+   wayland_window_->SetContentsBounds();
+   wl_webos_shell_surface_set_state(webos_shell_surface_.get(),
+                                    WL_WEBOS_SHELL_SURFACE_STATE_MAXIMIZED);
+@@ -111,16 +112,32 @@ void WebosShellSurfaceWrapper::UnSetMaximized() {
+ }
+ 
+ void WebosShellSurfaceWrapper::SetFullscreen(WaylandOutput* wayland_output) {
++  fullscreen_requested_ = true;
+   wayland_window_->SetContentsBounds();
+   wl_webos_shell_surface_set_state(webos_shell_surface_.get(),
+                                    WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
+ }
+ 
+ void WebosShellSurfaceWrapper::UnSetFullscreen() {
++  fullscreen_requested_ = false;
+   wl_webos_shell_surface_set_state(webos_shell_surface_.get(),
+                                    WL_WEBOS_SHELL_SURFACE_STATE_DEFAULT);
+ }
+ 
++PlatformWindowState WebosShellSurfaceWrapper::ToClientWindowState(
++    uint32_t state) const {
++  const PlatformWindowState window_state = ToPlatformWindowState(state);
++  // chromium-native (patch 0086): the compositor reports "fullscreen" for any
++  // window that covers the screen, which is every app window on a TV. In
++  // Chromium kFullScreen also means the browser UI is hidden, so it is only
++  // valid if Chromium requested it. Otherwise the window is maximized.
++  if (window_state == PlatformWindowState::kFullScreen &&
++      !fullscreen_requested_) {
++    return PlatformWindowState::kMaximized;
++  }
++  return window_state;
++}
++
+ void WebosShellSurfaceWrapper::SetMinimized() {
+   wl_webos_shell_surface_set_state(webos_shell_surface_.get(),
+                                    WL_WEBOS_SHELL_SURFACE_STATE_MINIMIZED);
+@@ -209,7 +226,7 @@ void WebosShellSurfaceWrapper::StateChanged(
+ 
+   if (shell_surface_wrapper->wayland_window_)
+     shell_surface_wrapper->wayland_window_->HandleStateChanged(
+-        ToPlatformWindowState(state));
++        shell_surface_wrapper->ToClientWindowState(state));
+ }
+ 
+ void WebosShellSurfaceWrapper::PositionChanged(
+@@ -253,7 +270,7 @@ void WebosShellSurfaceWrapper::StateAboutToChange(
+ 
+   if (shell_surface_wrapper->wayland_window_)
+     shell_surface_wrapper->wayland_window_->HandleStateAboutToChange(
+-        ToPlatformWindowState(state));
++        shell_surface_wrapper->ToClientWindowState(state));
+ }
+ 
+ }  // namespace ui
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h
+--- a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h
++++ b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h
+@@ -25,6 +25,8 @@
+ 
+ namespace ui {
+ 
++enum class PlatformWindowState;
++
+ class WaylandConnection;
+ class WaylandWindowWebos;
+ 
+@@ -88,6 +90,11 @@ class WebosShellSurfaceWrapper : public WaylandShellSurfaceWrapper {
+   std::uint32_t applied_key_masks_;
+   wl::Object<wl_webos_shell_surface> webos_shell_surface_;
+   void SendAppProperties(const std::string& app_id);
++  // Converts a compositor state to the state Chromium's window should take.
++  PlatformWindowState ToClientWindowState(uint32_t state) const;
++  // Whether Chromium's last state request was fullscreen. Minimizing keeps it,
++  // so a fullscreen window comes back as fullscreen.
++  bool fullscreen_requested_ = false;
+   std::string pending_app_id_;  // chromium-native: SetAppId before Initialize
+ };
+ 

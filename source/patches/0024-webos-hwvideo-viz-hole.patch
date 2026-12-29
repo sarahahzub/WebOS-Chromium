@@ -1,51 +1,51 @@
 # why: Hardware video, part 2. The TV shows the video on a plane below the window, so viz must leave a transparent
-# hole. SkiaRenderer and SoftwareRenderer draw VideoHoleDrawQuads transparent instead of opaque black, also in
-# child render passes, with an alpha root pass. DirectRenderer reports the hole's rectangle to ozone
-# (cn_video_hole_geometry).
+# hole. SkiaRenderer and SoftwareRenderer draw VideoHoleDrawQuads transparent instead of opaque black, with an alpha
+# root pass. DirectRenderer reports the hole's rectangle to ozone (cn_video_hole_geometry).
+# - A render pass that carries a hole, at any depth, replaces what is below it in its parent instead of being blended.
+# - Such a pass skips its backdrop filter: Skia starts it with the filtered page behind it, and that fills the hole.
+# - The TV's PowerVR driver reports 0 for GL_ALPHA_BITS (not part of GLES 3) although the EGL config has 8 alpha bits. The
+#   output stays RGBA while hardware video is on.
 diff --git a/src/components/viz/service/display/direct_renderer.cc b/src/components/viz/service/display/direct_renderer.cc
-index dc776c68b..2b9d4668c 100644
 --- a/src/components/viz/service/display/direct_renderer.cc
 +++ b/src/components/viz/service/display/direct_renderer.cc
-@@ -3,6 +3,15 @@
- // found in the LICENSE file.
- 
- #include "components/viz/service/display/direct_renderer.h"
-+#include "components/viz/common/quads/video_hole_draw_quad.h"
-+
-+#include <sys/socket.h>  // chromium-native (patch 0023)
-+#include <sys/un.h>
-+#include <unistd.h>
-+
-+#include <cerrno>
-+#include <cstdlib>
-+#include <cstring>
+@@ -6,6 +6,7 @@
  
  #include <limits.h>
  #include <stddef.h>
-@@ -55,6 +64,22 @@
++#include <stdlib.h>
  
+ #include <algorithm>
+ #include <utility>
+@@ -31,6 +32,7 @@
+ #include "components/viz/common/quads/compositor_render_pass_draw_quad.h"
+ #include "components/viz/common/quads/draw_quad.h"
+ #include "components/viz/common/quads/solid_color_draw_quad.h"
++#include "components/viz/common/quads/video_hole_draw_quad.h"
+ #include "components/viz/common/resources/platform_color.h"
+ #include "components/viz/common/resources/shared_image_format.h"
+ #include "components/viz/common/resources/shared_image_format_utils.h"
+@@ -54,10 +56,20 @@
+ #include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/geometry/transform_util.h"
+ 
++
  namespace viz {
  
-+}  // namespace viz
-+
-+// chromium-native (patch 0023): defined in ozone (webos_foreign_video_window_manager.cc); weak so viz still links
-+// without it.
-+extern "C" __attribute__((weak)) void cn_video_hole_geometry(int x, int y, int w, int h);
-+
-+namespace viz {
-+
-+// chromium-native (patch 0023): the LG TV shows hardware video on a plane under the window. The browser process
-+// exported that plane from its window; this places it at the hole's window-pixel rect (every frame; deduped there).
-+void CnReportVideoHole(const base::UnguessableToken& token, const gfx::Rect& r) {
+ namespace {
+ 
++// chromium-native (patch 0023): the LG TV shows hardware video on a plane under
++// the window. The browser process exported that plane from its window; this
++// places it at the hole's window-pixel rect (every frame; deduped there).
++void CnReportVideoHole(const base::UnguessableToken& token,
++                       const gfx::Rect& r) {
 +  if (cn_video_hole_geometry) {
-+    cn_video_hole_geometry(r.x(), r.y(), r.width(), r.height());
 +  }
 +}
 +
- namespace {
- 
  // Enum used for UMA histogram. These enum values must not be changed or
-@@ -214,6 +239,32 @@ void DirectRenderer::DrawFrame(
+ // reused.
+ enum class RenderPassDrawRectAssign {
+@@ -216,6 +228,46 @@ void DirectRenderer::DrawFrame(
    current_frame_ = DrawingFrame();
    current_frame()->render_passes_in_draw_order = render_passes_in_draw_order;
    current_frame()->root_render_pass = root_render_pass;
@@ -57,18 +57,32 @@ index dc776c68b..2b9d4668c 100644
 +  if (getenv("CN_MEDIA_SOCK")) {
 +    for (const auto& pass : *render_passes_in_draw_order) {
 +      for (const DrawQuad* q : pass->quad_list) {
++        // chromium-native (patch 0024): a pass that draws a pass with a video
++        // hole carries the hole too, so it is drawn with kSrc into its own
++        // parent as well (video two or more layers deep).
++        if (q->material == DrawQuad::Material::kAggregatedRenderPass) {
++          if (pass.get() != root_render_pass &&
++              cn_hole_passes_.contains(
++                  AggregatedRenderPassDrawQuad::MaterialCast(q)
++                      ->render_pass_id)) {
++            cn_hole_passes_.insert(pass->id);
++          }
++          continue;
++        }
 +        if (q->material != DrawQuad::Material::kVideoHole) {
 +          continue;
 +        }
 +        root_render_pass->has_transparent_background = true;
 +        gfx::Transform t = pass->transform_to_root_target;
 +        t.PreConcat(q->shared_quad_state->quad_to_target_transform);
-+        const gfx::Rect r = gfx::ToEnclosingRect(t.MapRect(gfx::RectF(q->rect)));
++        const gfx::Rect r =
++            gfx::ToEnclosingRect(t.MapRect(gfx::RectF(q->rect)));
 +        LOG_IF(WARNING, cn_hole_logged_++ < 5)
 +            << "cn-ndl viz: video hole in pass " << pass->id.GetUnsafeValue()
 +            << (pass.get() == root_render_pass ? " (root)" : " (child)")
 +            << " root rect " << r.ToString();
-+        CnReportVideoHole(VideoHoleDrawQuad::MaterialCast(q)->overlay_plane_id, r);
++        CnReportVideoHole(VideoHoleDrawQuad::MaterialCast(q)->overlay_plane_id,
++                          r);
 +        if (pass.get() != root_render_pass) {
 +          cn_hole_passes_.insert(pass->id);
 +        }
@@ -79,7 +93,6 @@ index dc776c68b..2b9d4668c 100644
    if (overlay_processor_) {
      current_frame()->root_damage_rect.Union(
 diff --git a/src/components/viz/service/display/direct_renderer.h b/src/components/viz/service/display/direct_renderer.h
-index b52be5c36..b4f17967b 100644
 --- a/src/components/viz/service/display/direct_renderer.h
 +++ b/src/components/viz/service/display/direct_renderer.h
 @@ -13,6 +13,7 @@
@@ -90,86 +103,70 @@ index b52be5c36..b4f17967b 100644
  #include "base/memory/raw_ptr.h"
  #include "base/time/time.h"
  #include "build/build_config.h"
-@@ -134,6 +135,10 @@ class VIZ_SERVICE_EXPORT DirectRenderer {
+@@ -128,6 +129,10 @@ class VIZ_SERVICE_EXPORT DirectRenderer {
+   virtual void DidReceiveReleasedOverlays(
        const std::vector<gpu::Mailbox>& released_overlays) {}
  
-   // Public for tests that poke at internals.
 +  // chromium-native (patch 0023): child passes that contain a video hole.
 +  base::flat_set<AggregatedRenderPassId> cn_hole_passes_;
 +  int cn_hole_logged_ = 0;
 +
+   // Public for tests that poke at internals.
    struct VIZ_SERVICE_EXPORT DrawingFrame {
      DrawingFrame();
-     ~DrawingFrame();
 diff --git a/src/components/viz/service/display/skia_renderer.cc b/src/components/viz/service/display/skia_renderer.cc
-index bb58f1a6d..5d569e3c6 100644
 --- a/src/components/viz/service/display/skia_renderer.cc
 +++ b/src/components/viz/service/display/skia_renderer.cc
-@@ -4,6 +4,14 @@
+@@ -4,6 +4,8 @@
  
  #include "components/viz/service/display/skia_renderer.h"
  
-+#include <sys/socket.h>  // chromium-native (patch 0023)
-+#include <sys/un.h>
-+#include <unistd.h>
-+
-+#include <cerrno>
-+#include <cstdlib>
-+#include <cstring>
++#include <stdlib.h>
 +
  #include <algorithm>
  #include <array>
  #include <limits>
-@@ -49,6 +57,7 @@
- #include "components/viz/common/quads/solid_color_draw_quad.h"
- #include "components/viz/common/quads/texture_draw_quad.h"
- #include "components/viz/common/quads/tile_draw_quad.h"
-+#include "components/viz/common/quads/video_hole_draw_quad.h"
- #include "components/viz/common/resources/platform_color.h"
- #include "components/viz/common/resources/shared_image_format_utils.h"
- #include "components/viz/common/skia_helper.h"
-@@ -113,6 +122,15 @@
+@@ -116,6 +118,13 @@ namespace viz {
  
- namespace viz {
+ namespace {
  
-+// chromium-native (patch 0023): see direct_renderer.cc.
-+void CnReportVideoHole(const base::UnguessableToken& token, const gfx::Rect& r);
-+namespace {
++// chromium-native (patch 0023): the app's launcher plays video on the TV's own
++// video plane.
 +bool CnHwVideo() {
 +  static const bool on = getenv("CN_MEDIA_SOCK") && *getenv("CN_MEDIA_SOCK");
 +  return on;
 +}
-+}  // namespace
 +
- namespace {
- 
  // Feature to temporarily create a dump in the case where we try and sample from
-@@ -1573,7 +1591,11 @@ void SkiaRenderer::DrawQuadInternal(const DrawQuad* quad,
+ // a render pass that has never been drawn to.
+ // See: crbug.com/344458294, crbug.com/345673794
+@@ -1666,7 +1675,12 @@ void SkiaRenderer::DrawQuadInternal(const DrawQuad* quad,
      FlushBatchedQuads();
    }
  
 -  if (OverlayCandidate::RequiresOverlay(quad)) {
-+  // chromium-native (patch 0023): a VideoHoleDrawQuad "requires an overlay" and was replaced right here by an OPAQUE
-+  // BLACK quad (probe: framebuffer 0,0,0,255 at the hole), before the kVideoHole case below could punch the hole. With
-+  // hardware video the TV's plane is that overlay, so let the hole through to the transparent kSrc draw.
++  // chromium-native (patch 0023): a VideoHoleDrawQuad "requires an overlay" and
++  // would be replaced right here by an opaque black quad, before the kVideoHole
++  // case below can punch the hole. With hardware video the TV's plane is that
++  // overlay, so let the hole through to the transparent kSrc draw.
 +  if (OverlayCandidate::RequiresOverlay(quad) &&
 +      !(CnHwVideo() && quad->material == DrawQuad::Material::kVideoHole)) {
      // We cannot composite this quad properly, replace it with a fallback
      // solid color quad.
      if (!batched_quads_.empty()) {
-@@ -1589,6 +1611,11 @@ void SkiaRenderer::DrawQuadInternal(const DrawQuad* quad,
+@@ -1682,6 +1696,11 @@ void SkiaRenderer::DrawQuadInternal(const DrawQuad* quad,
  
    switch (quad->material) {
      case DrawQuad::Material::kAggregatedRenderPass:
-+      if (CnHwVideo() &&
-+          cn_hole_passes_.contains(
-+              AggregatedRenderPassDrawQuad::MaterialCast(quad)->render_pass_id)) {
++      if (CnHwVideo() && cn_hole_passes_.contains(
++                             AggregatedRenderPassDrawQuad::MaterialCast(quad)
++                                 ->render_pass_id)) {
 +        params->blend_mode = SkBlendMode::kSrc;  // chromium-native (patch 0023)
 +      }
        DrawRenderPassQuad(AggregatedRenderPassDrawQuad::MaterialCast(quad),
                           rpdq_params, params);
        break;
-@@ -1624,6 +1651,14 @@ void SkiaRenderer::DrawQuadInternal(const DrawQuad* quad,
+@@ -1717,6 +1736,14 @@ void SkiaRenderer::DrawQuadInternal(const DrawQuad* quad,
      case DrawQuad::Material::kInvalid:
        NOTREACHED();
      case DrawQuad::Material::kVideoHole:
@@ -184,30 +181,67 @@ index bb58f1a6d..5d569e3c6 100644
        // VideoHoleDrawQuad should only be used by Cast, and should
        // have been replaced by cast-specific OverlayProcessor before
        // reach here. In non-cast build, an untrusted render could send such
+@@ -3220,7 +3247,11 @@ SkiaRenderer::DrawRPDQParams SkiaRenderer::CalculateRPDQParams(
+   }
+ 
+   // Convert CC image filters for the backdrop into a SkImageFilter root node
+-  if (!quad->backdrop_filters.IsEmpty()) {
++  // chromium-native (patch 0024): no backdrop filter on a pass that carries a
++  // video hole. Skia fills such a layer with the filtered backdrop (the page
++  // behind it) and the transparent hole showed that instead of the TV's plane.
++  if (!quad->backdrop_filters.IsEmpty() &&
++      !(CnHwVideo() && cn_hole_passes_.contains(quad->render_pass_id))) {
+     rpdq_params.backdrop_filter_quality = quad->backdrop_filter_quality;
+ 
+     // quad->rect represents the layer's bounds *after* any display scale has
 diff --git a/src/components/viz/service/display/software_renderer.cc b/src/components/viz/service/display/software_renderer.cc
-index d262c5be3..b849147c0 100644
 --- a/src/components/viz/service/display/software_renderer.cc
 +++ b/src/components/viz/service/display/software_renderer.cc
-@@ -4,6 +4,8 @@
- 
+@@ -5,6 +5,7 @@
  #include "components/viz/service/display/software_renderer.h"
  
-+#include <cstdlib>  // chromium-native (patch 0023)
-+
  #include <array>
++#include <cstdlib>  // chromium-native (patch 0023)
  #include <memory>
  #include <utility>
-@@ -359,6 +361,13 @@ void SoftwareRenderer::DoDrawQuad(const DrawQuad* quad,
+ #include <vector>
+@@ -439,6 +440,15 @@ void SoftwareRenderer::DoDrawQuad(const DrawQuad* quad,
      case DrawQuad::Material::kSharedElement:
        NOTREACHED();
      case DrawQuad::Material::kVideoHole:
-+      if (getenv("CN_MEDIA_SOCK")) {  // chromium-native (patch 0023): transparent hole for the TV video plane
++      // chromium-native (patch 0023): transparent hole for the TV's video plane.
++      if (getenv("CN_MEDIA_SOCK")) {
 +        current_paint_.setColor(SkColors::kTransparent);
 +        current_paint_.setBlendMode(SkBlendMode::kSrc);
-+        current_canvas_->drawRect(gfx::RectToSkRect(quad->visible_rect), current_paint_);
++        current_canvas_->drawRect(gfx::RectToSkRect(quad->visible_rect),
++                                  current_paint_);
 +        current_paint_.setBlendMode(SkBlendMode::kSrcOver);
 +        break;
 +      }
        // VideoHoleDrawQuad should only be used by Cast, and should
        // have been replaced by cast-specific OverlayProcessor before
        // reach here. In non-cast build, an untrusted render could send such
+diff --git a/src/components/viz/service/display_embedder/skia_output_device_gl.cc b/src/components/viz/service/display_embedder/skia_output_device_gl.cc
+--- a/src/components/viz/service/display_embedder/skia_output_device_gl.cc
++++ b/src/components/viz/service/display_embedder/skia_output_device_gl.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "components/viz/service/display_embedder/skia_output_device_gl.h"
+ 
++#include <cstdlib>  // chromium-native (patch 0023): getenv
+ #include <tuple>
+ #include <utility>
+ 
+@@ -136,6 +137,12 @@ SkiaOutputDeviceGL::SkiaOutputDeviceGL(
+   gr_context->resetContext(kRenderTarget_GrGLBackendState);
+   glGetIntegerv(GL_ALPHA_BITS, &alpha_bits);
+   CHECK_GL_ERROR();
++  // chromium-native (patch 0023): GL_ALPHA_BITS is not part of GLES 3, and the
++  // TV's PowerVR driver answers 0 although the EGL config has 8 alpha bits. The
++  // video hole needs the alpha channel.
++  if (alpha_bits == 0 && getenv("CN_MEDIA_SOCK") && *getenv("CN_MEDIA_SOCK")) {
++    alpha_bits = 8;
++  }
+ 
+   auto color_type = kRGBA_8888_SkColorType;
+ 

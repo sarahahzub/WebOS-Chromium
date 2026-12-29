@@ -1,12 +1,48 @@
 # why: Sharp UI at 1080p. LSM has no wp_viewporter, so per-surface scaling is off, and --force-device-scale-factor only
-# magnified the content of a 1280x720 surface. ui_scale does not need a viewport when the buffer scale is 1, so
+# magnifies the content of a 1280x720 surface. ui_scale does not need a viewport when the buffer scale is 1, so
 # enable it whenever a scale is forced. run.sh uses a 1920x1080 window with --force-device-scale-factor=1.5
-# (1280x720 DIP).
+# (1280x720 DIP). The EGL surface leaves the forced scale out of its buffer scale, as WaylandFrameManager does: with
+# ceil(1.5) = 2 LSM sees a 960x540 window, and pointer clicks land in the wrong place.
+diff --git a/src/ui/ozone/platform/wayland/gpu/gl_surface_wayland.cc b/src/ui/ozone/platform/wayland/gpu/gl_surface_wayland.cc
+--- a/src/ui/ozone/platform/wayland/gpu/gl_surface_wayland.cc
++++ b/src/ui/ozone/platform/wayland/gpu/gl_surface_wayland.cc
+@@ -6,11 +6,14 @@
+ 
+ #include <wayland-egl.h>
+ 
++#include <algorithm>  // chromium-native (patch 0032)
++#include <cmath>
+ #include <memory>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "third_party/angle/include/EGL/egl.h"
++#include "ui/display/display.h"  // chromium-native (patch 0032)
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/presentation_feedback.h"
+ #include "ui/gl/gl_surface_presentation_helper.h"
+@@ -53,7 +56,16 @@ bool GLSurfaceWayland::Resize(const gfx::Size& size,
+   }
+   wl_egl_window_resize(egl_window_.get(), size.width(), size.height(), 0, 0);
+   size_ = size;
+-  scale_factor_ = ceil(scale_factor);
++  // chromium-native (patch 0032): scale_factor includes the ui_scale from
++  // --force-device-scale-factor. WaylandFrameManager divides it out, and this
++  // EGL path has to as well, or the window gets buffer scale 2 and the
++  // compositor sends pointer positions at half size.
++  if (display::Display::HasForceDeviceScaleFactor()) {
++    // Same clamp as WaylandWindowManager::DetermineUiScale.
++    scale_factor /=
++        std::clamp(display::Display::GetForcedDeviceScaleFactor(), 0.5f, 3.0f);
++  }
++  scale_factor_ = std::max(1.0f, std::ceil(scale_factor - 0.01f));
+   return true;
+ }
+ 
 diff --git a/src/ui/ozone/platform/wayland/host/wayland_connection.cc b/src/ui/ozone/platform/wayland/host/wayland_connection.cc
-index b2c754a..95e1e3e 100644
 --- a/src/ui/ozone/platform/wayland/host/wayland_connection.cc
 +++ b/src/ui/ozone/platform/wayland/host/wayland_connection.cc
-@@ -26,6 +26,7 @@
+@@ -22,6 +22,7 @@
  #include "base/trace_event/trace_event.h"
  #include "third_party/skia/include/core/SkBitmap.h"
  #include "ui/base/ui_base_features.h"
@@ -14,17 +50,21 @@ index b2c754a..95e1e3e 100644
  #include "ui/events/devices/device_data_manager.h"
  #include "ui/events/devices/input_device.h"
  #include "ui/events/devices/keyboard_device.h"
-@@ -635,7 +636,12 @@ bool WaylandConnection::UsePerSurfaceScaling() const {
+@@ -628,7 +629,16 @@ bool WaylandConnection::UsePerSurfaceScaling() const {
  }
  
  bool WaylandConnection::IsUiScaleEnabled() const {
 -  return UsePerSurfaceScaling();
-+  // chromium-native (patch 0032): LG's compositor has no wp_viewporter, so per-surface scaling is off. With
-+  // --force-device-scale-factor (run.sh) the forced scale still becomes the window's ui_scale: the window is
-+  // 1920x1080 on the compositor (buffer scale 1, no viewport needed) and Chrome lays out 1280x720 DIP in it, so the
-+  // UI keeps its size and is drawn at the panel's resolution. Without this the forced scale only magnified the
-+  // content inside a 1280x720 surface (cropped).
-+  return UsePerSurfaceScaling() || display::Display::HasForceDeviceScaleFactor();
++  // chromium-native (patch 0032): LG's compositor has no wp_viewporter, so
++  // per-surface scaling is off. With
++  // --force-device-scale-factor (run.sh) the forced scale still becomes the
++  // window's ui_scale: the window is 1920x1080 on the compositor (buffer scale
++  // 1, no viewport needed) and Chrome lays out 1280x720 DIP in it, so the UI
++  // keeps its size and is drawn at the panel's resolution. Without this the
++  // forced scale only magnified the content inside a 1280x720 surface
++  // (cropped).
++  return UsePerSurfaceScaling() ||
++         display::Display::HasForceDeviceScaleFactor();
  }
  
  bool WaylandConnection::SupportsSessionManagement() const {

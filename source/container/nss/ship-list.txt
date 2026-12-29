@@ -1,7 +1,6 @@
 libnss3.so
 libnssutil3.so
 libsmime3.so
-libssl3.so
 libsoftokn3.so
 libfreebl3.so
 libnssckbi.so

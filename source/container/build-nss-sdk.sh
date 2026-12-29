@@ -1,9 +1,7 @@
 #!/bin/bash
-# build-nss-sdk.sh: NSS 3.125 and NSPR 4.38.2 for the webOS 4 TVs, built on the build host with the prebuilt openlgtv SDK.
-# why: the buildroot source build (container/build-nss.sh) did not finish on Modal (glibc-polyfills pulled in by the
-# toolchain), so this uses the released SDK 2026.08-webos instead. It has gcc 16.2.0 and the
-# glibc 2.12 sysroot, but no NSS or NSPR. The two libraries are built here from the upstream Mozilla tarballs with the
-# same versions, the buildroot package patches (container/nss/patches) and the buildroot make variables.
+# build-nss-sdk.sh: NSS and NSPR for TVs that lack them (webOS 4 and older), built on the build host with the openlgtv SDK.
+# The SDK has gcc 16.2.0 and a glibc 2.12 sysroot, but no NSS or NSPR. Both are built here from Mozilla's tarballs with
+# buildroot's package patches (container/nss/patches) and make variables.
 # Glibc polyfills stay off: -tno-lgtv-compat on every compile and link, and a check that no shipped file uses a symbol
 # from the SDK's libglibc_polyfills.a. Output: nss.tar.zst (lib/ and nss-report.txt) and nss.sha256 under
 # ~/nssjob/out/<id>/, and the same archive on the Modal Volume at artifacts/<id>/ (collect.sh reads it from there).
@@ -43,7 +41,7 @@ mkdir -p "$OUT"; : >"$LOG"
 for v in SDK_URL SDK_SHA256 NSS_TARBALL_URL NSS_TARBALL_SHA256 NSPR_TARBALL_URL NSPR_TARBALL_SHA256 NSS_VERSION NSPR_VERSION SDK_TAG; do
 	[ -n "${!v:-}" ] || die "$v is not set in config.env"
 done
-[ "$(grep -c . "$SHIP")" -eq 10 ] || die "ship-list.txt must have 10 names"
+[ "$(grep -c . "$SHIP")" -gt 0 ] || die "ship-list.txt is empty"
 for p in "$PATCHES"/*.patch; do [ -e "$p" ] || die "no patches in $PATCHES"; done
 
 # 1. SDK: download once, verify the release sha256, extract, relocate
@@ -54,7 +52,8 @@ fi
 echo "$SDK_SHA256  $SDK_TAR" | sha256sum -c - >>"$LOG" 2>&1 || die "SDK sha256 does not match config.env"
 if [ ! -d "$SDK_DIR" ]; then mkdir -p "$NJ/sdk-$HOSTARCH" && tar -xzf "$SDK_TAR" -C "$NJ/sdk-$HOSTARCH"; fi
 [ -d "$SDK_DIR" ] || die "SDK did not extract to $SDK_DIR"
-file -L "$SDK_DIR/bin/arm-webos-linux-gnueabi-gcc" | tee -a "$LOG" | grep -qi "$( [ $HOSTARCH = aarch64 ] && echo aarch64 || echo x86-64 )" ||
+file -L "$SDK_DIR/bin/arm-webos-linux-gnueabi-gcc" | tee -a "$LOG" |
+	grep -i "$( [ $HOSTARCH = aarch64 ] && echo aarch64 || echo x86-64 )" >/dev/null ||
 	echo "WARNING: the SDK gcc is not a native $HOSTARCH binary" | tee -a "$LOG"
 (cd "$SDK_DIR" && ./relocate-sdk.sh >>"$LOG" 2>&1) || die "relocate-sdk.sh failed (see $LOG)"
 [ -x "$SDK_DIR/bin/arm-webos-linux-gnueabi-gcc" ] || die "cross gcc not found in the SDK"
@@ -71,57 +70,51 @@ else
 fi
 # 2. upstream tarballs, checked against the Mozilla SHA256SUMS values in config.env
 if [ $RESUMED = 0 ]; then
-rm -rf "$WORK"; mkdir -p "$WORK/dl" "$WORK/src"
-fetch() {  # fetch URL SHA256 DEST
-	curl -fsSL -o "$3" "$1" || die "download failed: $1"
-	echo "$2  $3" | sha256sum -c - >>"$LOG" 2>&1 || die "sha256 mismatch for $1"
-}
-fetch "$NSS_TARBALL_URL" "$NSS_TARBALL_SHA256" "$WORK/dl/nss.tar.gz"
-fetch "$NSPR_TARBALL_URL" "$NSPR_TARBALL_SHA256" "$WORK/dl/nspr.tar.gz"
-tar -xzf "$WORK/dl/nss.tar.gz" -C "$WORK/src"
-tar -xzf "$WORK/dl/nspr.tar.gz" -C "$WORK/src"
-NSS_SRC=$WORK/src/nss-$NSS_VERSION
-NSPR_SRC=$WORK/src/nspr-$NSPR_VERSION/nspr
-[ -d "$NSS_SRC/nss" ] || die "NSS source tree not found"
-[ -d "$NSPR_SRC" ] || die "NSPR source tree not found"
+	rm -rf "$WORK"; mkdir -p "$WORK/dl" "$WORK/src"
+	fetch() {  # fetch URL SHA256 DEST
+		curl -fsSL -o "$3" "$1" || die "download failed: $1"
+		echo "$2  $3" | sha256sum -c - >>"$LOG" 2>&1 || die "sha256 mismatch for $1"
+	}
+	fetch "$NSS_TARBALL_URL" "$NSS_TARBALL_SHA256" "$WORK/dl/nss.tar.gz"
+	fetch "$NSPR_TARBALL_URL" "$NSPR_TARBALL_SHA256" "$WORK/dl/nspr.tar.gz"
+	tar -xzf "$WORK/dl/nss.tar.gz" -C "$WORK/src"
+	tar -xzf "$WORK/dl/nspr.tar.gz" -C "$WORK/src"
+	[ -d "$NSS_SRC/nss" ] || die "NSS source tree not found"
+	[ -d "$NSPR_SRC" ] || die "NSPR source tree not found"
 
-# 3. buildroot package patches (apply in name order, paths relative to the NSS source root)
-for p in "$PATCHES"/*.patch; do
-	patch -d "$NSS_SRC" -p1 -s <"$p" || die "patch failed: $(basename "$p")"
-	log "patch applied: $(basename "$p")"
-done
+	# 3. buildroot package patches (apply in name order, paths relative to the NSS source root)
+	for p in "$PATCHES"/*.patch; do
+		patch -d "$NSS_SRC" -p1 -s <"$p" || die "patch failed: $(basename "$p")"
+		log "patch applied: $(basename "$p")"
+	done
 fi
 
 # 4. cross environment: SDK gcc, no webOS compat (-tno-lgtv-compat), softfp, cortex-a9 with neon-fp16
 export PATH="$SDK_DIR/bin:$PATH"
 export CC=arm-webos-linux-gnueabi-gcc AR=arm-webos-linux-gnueabi-gcc-ar RANLIB=arm-webos-linux-gnueabi-gcc-ranlib
-# -Dsecure_getenv=getenv: the SDK's glibc 2.12 has no secure_getenv (2.17), and NSS freebl calls it (run
-# 20261104T132429Z). It only differs from getenv in setuid programs; the browser is not setuid. (The SDK's own fix
-# for this would be glibc-polyfills, which we do not use.)
+# -Dsecure_getenv=getenv: the SDK's glibc 2.12 has no secure_getenv (2.17), and NSS freebl calls it. The two differ only
+# in setuid programs, which the browser is not.
 TCFLAGS="-mcpu=cortex-a9 -mfpu=neon-fp16 -mfloat-abi=softfp -O2 -tno-lgtv-compat -Dsecure_getenv=getenv"
 TLDFLAGS="-tno-lgtv-compat"
 # NSS builds its host helper nsinstall with NATIVE_CC=/usr/bin/gcc but the same LDFLAGS, and the host gcc rejects
-# -tno-lgtv-compat (run 20261104T123450Z). So the NSS target flags go into a cross-compiler wrapper instead of Linux.mk.
+# -tno-lgtv-compat. So the NSS target flags go into a cross-compiler wrapper instead of Linux.mk.
 mkdir -p "$WORK/bin"
 printf '#!/bin/sh\nexec %s %s "$@"\n' "$SDK_DIR/bin/arm-webos-linux-gnueabi-gcc" "$TCFLAGS" >"$WORK/bin/cross-cc"
 chmod +x "$WORK/bin/cross-cc"
-STAGE=$WORK/stage
 log "toolchain: $($CC --version | sed -n 1p)"
 log "sysroot: $($CC -print-sysroot)"
 
 # 5. NSPR (configure with the buildroot options for an ARM target, 32-bit)
 if [ $RESUMED = 0 ]; then
-log "NSPR $NSPR_VERSION configure"
-# HOST_CC: NSPR builds nsinstall (a helper that runs on the build machine) with it. Without it, configure picks the
-# cross compiler and the install step fails with "nsinstall: No such file or directory" (run 20261104T114748Z).
-(cd "$NSPR_SRC" && CFLAGS="$TCFLAGS" LDFLAGS="$TLDFLAGS" HOST_CC=/usr/bin/gcc HOST_CFLAGS="-g -O2" HOST_LDFLAGS="-lc" \
-	./configure --host=arm-webos-linux-gnueabi --disable-64bit >"$OUT/nspr-configure.log" 2>&1) ||
-	die "NSPR configure failed (see $OUT/nspr-configure.log)"
-log "NSPR build"
-(cd "$NSPR_SRC" && make -j"$(nproc)" >"$OUT/nspr-build.log" 2>&1 && make install DESTDIR="$STAGE" >>"$OUT/nspr-build.log" 2>&1) ||
-	die "NSPR build failed (see $OUT/nspr-build.log)"
-NSPR_INC=$STAGE/usr/local/include/nspr
-NSPR_LIB=$STAGE/usr/local/lib
+	log "NSPR $NSPR_VERSION configure"
+	# HOST_CC: NSPR builds nsinstall (a helper that runs on the build machine) with it. Without it, configure picks the
+	# cross compiler and the install step fails with "nsinstall: No such file or directory".
+	(cd "$NSPR_SRC" && CFLAGS="$TCFLAGS" LDFLAGS="$TLDFLAGS" HOST_CC=/usr/bin/gcc HOST_CFLAGS="-g -O2" HOST_LDFLAGS="-lc" \
+		./configure --host=arm-webos-linux-gnueabi --disable-64bit >"$OUT/nspr-configure.log" 2>&1) ||
+		die "NSPR configure failed (see $OUT/nspr-configure.log)"
+	log "NSPR build"
+	(cd "$NSPR_SRC" && make -j"$(nproc)" >"$OUT/nspr-build.log" 2>&1 && make install DESTDIR="$STAGE" >>"$OUT/nspr-build.log" 2>&1) ||
+		die "NSPR build failed (see $OUT/nspr-build.log)"
 fi
 NSPR_INC=$STAGE/usr/local/include/nspr
 NSPR_LIB=$STAGE/usr/local/lib
@@ -132,20 +125,20 @@ log "NSS $NSS_VERSION build"
 # buildroot appends the target flags to coreconf/Linux.mk (LIBNSS_FIXUP_LINUX_MK)
 # (target flags: in $WORK/bin/cross-cc, see section 4; host tools keep plain /usr/bin/gcc)
 # CC through the environment, not the make command line: a command-line CC also overrides coreconf/nsinstall's
-# CC = $(NATIVE_CC), and an ARM nsinstall cannot run on the build host (run 20261104T125314Z).
+# CC = $(NATIVE_CC), and an ARM nsinstall cannot run on the build host.
 export CC=$WORK/bin/cross-cc
 NSS_VARS=(BUILD_OPT=1 MOZILLA_CLIENT=1 "NSPR_INCLUDE_DIR=$NSPR_INC" "NSPR_LIB_DIR=$NSPR_LIB" NS_USE_GCC=1 NSS_DISABLE_GTESTS=1
 	NSS_USE_SYSTEM_SQLITE=1 USE_SYSTEM_ZLIB=1 NATIVE_CC=/usr/bin/gcc OS_ARCH=Linux OS_RELEASE=2.6 OS_TEST=arm
 	NSS_ENABLE_WERROR=0 FREEBL_NO_DEPEND=1 "SOURCE_MD_DIR=$NSS_SRC/dist" "DIST=$NSS_SRC/dist" CHECKLOC=)
-# Serial, like buildroot's $(MAKE1) for libnss: with -j, coreconf's $(shell $(MAKE) get_objs) captured make's
-# "Entering directory '...'" lines and rules.mk failed with "multiple target patterns" (run 20261104T130847Z).
+# Serial, like buildroot's $(MAKE1) for libnss: with -j, coreconf's $(shell $(MAKE) get_objs) captures make's
+# "Entering directory '...'" lines and rules.mk fails with "multiple target patterns".
 (cd "$NSS_SRC/nss" && make -j1 --no-print-directory coreconf "${NSS_VARS[@]}" >"$OUT/nss-build.log" 2>&1 &&
 	make -j1 --no-print-directory lib/dbm all "${NSS_VARS[@]}" NATIVE_FLAGS="-DLINUX" NATIVE_LDFLAGS="" >>"$OUT/nss-build.log" 2>&1) ||
 	die "NSS build failed (see $OUT/nss-build.log)"
 NSS_LIB=$NSS_SRC/dist/lib
 log "NSS build done"
 
-# 7. copy the ten shipped files (dereferenced). NSS files come from dist/lib, NSPR files from the NSPR stage.
+# 7. copy the shipped files (dereferenced). NSS files come from dist/lib, NSPR files from the NSPR stage.
 rm -rf "$WORK/nss-out"; mkdir -p "$WORK/nss-out/lib"
 while IFS= read -r n; do
 	[ -n "$n" ] || continue
@@ -158,7 +151,7 @@ NO=$WORK/nss-out
 CHECKS=$WORK/checks.txt; : >"$CHECKS"
 
 # 8. checks (fatal on failure)
-# 8a. ELF rules from design 5.2.1, the same as container/build-nss.sh
+# 8a. ELF rules: ARM soft-float, no glibc symbol newer than GLIBC_LIMIT, every needed library shipped or on the TV
 allg=""
 while IFS= read -r n; do
 	[ -n "$n" ] || continue
@@ -212,7 +205,7 @@ while IFS= read -r n; do
 	[ -z "$hit" ] || die "$n: defines polyfill symbols: $hit"
 	hit=$(comm -12 "$POLY" <(printf '%s\n' "$refs" | sort -u) | head -3 | tr '\n' ' ')
 	[ -z "$hit" ] || die "$n: needs polyfill symbols from the TV: $hit"
-	readelf -d "$f" | grep -i 'NEEDED' | grep -qi 'polyfill\|_compat' && die "$n: NEEDED a polyfill or compat library"
+	readelf -d "$f" | grep 'NEEDED' | grep -i 'polyfill\|_compat' >/dev/null && die "$n: NEEDED a polyfill or compat library"
 done <"$SHIP"
 log "polyfill check ok: no shipped file defines or needs a polyfill symbol"
 
@@ -220,7 +213,7 @@ log "polyfill check ok: no shipped file defines or needs a polyfill symbol"
 nssh=$(find "$NSS_SRC/dist/public" -name nss.h -print -quit 2>/dev/null || true)
 prh=$(find "$NSPR_INC" -name prinit.h -print -quit 2>/dev/null || true)   # NSPR has no prversion.h; PR_VERSION is in prinit.h
 [ -n "$nssh" ] || die "nss.h not found"
-[ -n "$prh" ] || die "prversion.h not found"
+[ -n "$prh" ] || die "prinit.h not found"
 nssv=$(sed -n 's/^#define NSS_VERSION[[:space:]]*"\([0-9.]*\)".*/\1/p' "$nssh" | sed -n '1p')
 nsprv=$(sed -n 's/^#define PR_VERSION[[:space:]]*"\([0-9.]*\)".*/\1/p' "$prh" | sed -n '1p')
 [ "$nssv" = "$NSS_VERSION" ] || die "NSS in the build is '$nssv', config.env says $NSS_VERSION"
@@ -260,14 +253,14 @@ log "artifact $OUT/nss.tar.zst ($(stat -c %s "$OUT/nss.tar.zst") bytes)"
 cp "$REPORT" "$OUT/nss-report.txt"
 # NSS_UPLOAD=0: keep the result in $OUT only (upload it yourself to <volume>/artifacts/<id>/nss.tar.zst)
 if [ "${NSS_UPLOAD:-1}" = 1 ]; then
-VOLNAME=${MODAL_VOLUME:-chromium-webos}
-MODAL_PROFILE="${CN_PROFILE:-default}" modal volume put "$VOLNAME" "$OUT/nss.tar.zst" "artifacts/$ID/nss.tar.zst" --force >>"$LOG" 2>&1 ||
-	die "upload to the Volume failed (see $LOG)"
-MODAL_PROFILE="${CN_PROFILE:-default}" modal volume put "$VOLNAME" "$OUT/nss.sha256" "artifacts/$ID/nss.sha256" --force >>"$LOG" 2>&1 ||
-	die "upload of nss.sha256 failed"
-log "uploaded artifacts/$ID/ on the Volume $VOLNAME"
+	VOLNAME=${MODAL_VOLUME:?not set in config.env}
+	MODAL_PROFILE="${CN_PROFILE:-default}" modal volume put "$VOLNAME" "$OUT/nss.tar.zst" "artifacts/$ID/nss.tar.zst" --force >>"$LOG" 2>&1 ||
+		die "upload to the Volume failed (see $LOG)"
+	MODAL_PROFILE="${CN_PROFILE:-default}" modal volume put "$VOLNAME" "$OUT/nss.sha256" "artifacts/$ID/nss.sha256" --force >>"$LOG" 2>&1 ||
+		die "upload of nss.sha256 failed"
+	log "uploaded artifacts/$ID/ on the Volume $VOLNAME"
 else
-log "NSS_UPLOAD=0: not uploaded; artifact in $OUT"
+	log "NSS_UPLOAD=0: not uploaded; artifact in $OUT"
 fi
 
 # 11. clean the big work tree (sources and build objects); keep $OUT
