@@ -5,11 +5,9 @@
 //  2. HLS master playlists (.m3u8): stream variants above the limit are removed before the player sees them.
 //  3. DASH manifests (.mpd): video representations above the limit are removed the same way.
 // At least one stream is always kept (the smallest), so a video never loses all its streams.
-// Nothing is changed in Cloudflare's challenge pages and frames (its bot check flags changed browser functions and
-// then never lets the page through), on sites where TV Tools is turned off, and navigator is left alone when the
-// site gets Chromium's own user agent (Desktop version). Cloudflare's "Just a moment..." page is served on the site's
-// own URL: there nothing is wrapped and the site switches to the Desktop version (bridge.js, bg.js). On other 403 and
-// 503 responses only the user agent stays consistent with the request header.
+// Nothing is changed in Cloudflare's challenge pages and frames (its check doesn't pass with changed browser functions)
+// and on sites where TV Tools is turned off. On other 403 and 503 responses only the user agent stays consistent with the
+// request header.
 (function () {
   "use strict";
   if (/(^|\.)challenges\.cloudflare\.com$/.test(location.hostname) ||
@@ -23,42 +21,46 @@
   var KEY = "__tvtools_cfg";
   // Defaults until the bridge sends the settings (first visit to a site): the extension's own defaults.
   var cfg = {
-    enabled: true, hardware: true, maxHeight: 1080, maxFps: 60, h264Only: false,
-    ua: "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 " +
-      "Safari/537.36 WebAppManager"
+    enabled: true, hardware: true, maxHeight: 1080, maxFps: 60, h264Only: false
   };
-  try {
-    var cached = localStorage.getItem(KEY);
-    if (cached) cfg = Object.assign(cfg, JSON.parse(cached));
-  } catch (e) { /* no storage here: defaults */ }
+  // The page in the tab has bridge.js, which keeps the settings here for the next visit. Frames get what differs from the
+  // defaults from the files in cfg/, which bg.js registers to run right after this one.
+  if (window === window.top) {
+    try {
+      var cached = localStorage.getItem(KEY);
+      if (cached) cfg = Object.assign(cfg, JSON.parse(cached));
+    } catch (e) { /* no storage here: defaults */ }
+  }
+  // The video limits change functions through set(), so that they can be taken back.
+  var undo = [];
+  function set(obj, name, desc) {
+    var old = Object.getOwnPropertyDescriptor(obj, name);
+    undo.push(function () { if (old) Object.defineProperty(obj, name, old); else delete obj[name]; });
+    Object.defineProperty(obj, name, desc);
+  }
+  function replace(obj, name, fn) {
+    var old = Object.getOwnPropertyDescriptor(obj, name);
+    set(obj, name, { value: fn, configurable: true, writable: true, enumerable: old ? old.enumerable : true });
+  }
   // Turned off for this site (cached from the last visit): leave the page completely untouched.
   if (cfg.enabled === false) return;
   document.addEventListener("tvtools-config", function (ev) {
     try { cfg = Object.assign(cfg, JSON.parse(ev.detail)); } catch (e) {}
+    if (cfg.untouched) {   // cfg/off.js, before the page's own scripts: a frame of a site where TV Tools is off
+      undo.forEach(function (f) { f(); });
+      undo = [];
+      return;
+    }
   });
   document.dispatchEvent(new CustomEvent("tvtools-hello"));
 
-  // USER AGENT: the network requests get it from a declarativeNetRequest rule (bg.js); scripts read it here.
-  // With a TV or custom user agent, navigator.userAgentData is hidden so sites go by the user agent string.
-  (function () {
-    var NP = window.Navigator && Navigator.prototype;
-    if (!NP || !cfg.ua) return;   // Desktop version: Chromium's own navigator, unchanged
-    var dUA = Object.getOwnPropertyDescriptor(NP, "userAgent");
-    var dAV = Object.getOwnPropertyDescriptor(NP, "appVersion");
-    var dUD = Object.getOwnPropertyDescriptor(NP, "userAgentData");
-    if (dUA && dUA.get) {
-      Object.defineProperty(NP, "userAgent", { configurable: true, enumerable: dUA.enumerable,
-        get: function () { return cfg.ua || dUA.get.call(this); } });
+  // USER AGENT: the browser itself sends and shows the one set in TV Tools (bg.js). navigator.userAgentData can't say it:
+  // with a TV or custom user agent its list of brands is empty, and it is hidden, so sites go by the user agent string.
+  try {
+    if (navigator.userAgentData && !navigator.userAgentData.brands.length) {
+      Object.defineProperty(Navigator.prototype, "userAgentData", { configurable: true, enumerable: true, get: function () { return undefined; } });
     }
-    if (dAV && dAV.get) {
-      Object.defineProperty(NP, "appVersion", { configurable: true, enumerable: dAV.enumerable,
-        get: function () { return cfg.ua ? cfg.ua.replace(/^Mozilla\//, "") : dAV.get.call(this); } });
-    }
-    if (dUD && dUD.get) {
-      Object.defineProperty(NP, "userAgentData", { configurable: true, enumerable: dUD.enumerable,
-        get: function () { return cfg.ua ? undefined : dUD.get.call(this); } });
-    }
-  })();
+  } catch (e) { /* no user agent data here */ }
 
   // A challenge or error page (Cloudflare's interstitial is a 403/503 on the site's own URL): no other changes.
   try {
@@ -89,7 +91,7 @@
   function wrapCheck(obj, name, no) {
     var orig = obj && obj[name];
     if (typeof orig !== "function") return;
-    obj[name] = function (t) { return typeOver(t) ? no : orig.apply(this, arguments); };
+    replace(obj, name, function (t) { return typeOver(t) ? no : orig.apply(this, arguments); });
   }
   wrapCheck(window.MediaSource, "isTypeSupported", false);
   wrapCheck(window.ManagedMediaSource, "isTypeSupported", false);
@@ -98,7 +100,7 @@
   var mc = navigator.mediaCapabilities;
   if (mc && typeof mc.decodingInfo === "function") {
     var origInfo = mc.decodingInfo.bind(mc);
-    mc.decodingInfo = function (c) {
+    replace(mc, "decodingInfo", function (c) {
       var v = c && c.video;
       if (cfg.enabled && v && (badCodec(v.contentType) || overSize(v.width, v.height) || overFps(v.framerate))) {
         return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: c });
@@ -111,7 +113,7 @@
         });
       }
       return p;
-    };
+    });
   }
 
   // 2./3. Manifest filtering
@@ -218,7 +220,7 @@
   // fetch()
   var origFetch = window.fetch;
   if (typeof origFetch === "function") {
-    window.fetch = function () {
+    replace(window, "fetch", function () {
       var p = origFetch.apply(this, arguments);
       if (!cfg.enabled) return p;
       return p.then(function (r) {
@@ -236,7 +238,7 @@
           return nr;
         }, function () { return r; });
       });
-    };
+    });
   }
 
   // XMLHttpRequest (hls.js, dash.js and Shaka use it by default)
@@ -245,13 +247,13 @@
     var dText = Object.getOwnPropertyDescriptor(XO, "responseText");
     var dResp = Object.getOwnPropertyDescriptor(XO, "response");
     var origOpen = XO.open;
-    XO.open = function (method, url) {
+    replace(XO, "open", function (method, url) {
       this.__tvUrl = String(url);
       this.__tvDone = false;
       this.__tvText = null;
       this.__tvBuf = null;
       return origOpen.apply(this, arguments);
-    };
+    });
     var filtered = function (x) {
       if (x.__tvDone) return;
       if (x.readyState !== 4) return;
@@ -271,13 +273,13 @@
       } catch (e) { /* unfiltered */ }
     };
     if (dText && dText.get) {
-      Object.defineProperty(XO, "responseText", {
+      set(XO, "responseText", {
         configurable: true, enumerable: dText.enumerable,
         get: function () { filtered(this); return this.__tvText !== null && this.__tvText !== undefined ? this.__tvText : dText.get.call(this); }
       });
     }
     if (dResp && dResp.get) {
-      Object.defineProperty(XO, "response", {
+      set(XO, "response", {
         configurable: true, enumerable: dResp.enumerable,
         get: function () {
           filtered(this);
@@ -288,11 +290,10 @@
       });
     }
   }
-  // MEDIA KEYS (r/webos, LG C3, 2026-11-05): the remote's Play (evdev 207) and Pause (119), and buttons mapped to them
-  // with Input Hook, reach the page as keydown "MediaPlay" / "Pause"; desktop Chrome sends media keys to the player
-  // over D-Bus (MPRIS), which the TV doesn't have, so nothing happened. Here they control the page's main video:
-  // the playing one, else the biggest visible one. A site that handles the key itself (calls preventDefault, like
-  // YouTube's TV layout with keyCode 19/415) is left alone. Same-origin iframes are searched too.
+  // MEDIA KEYS: the remote's Play and Pause reach the page as keydown "MediaPlay" / "Pause". Desktop Chrome sends media
+  // keys to the player over D-Bus (MPRIS), which the TV doesn't have. Here they control the page's main video: the playing
+  // one, else the biggest visible one. A site that handles the key itself (preventDefault) is left alone. Same-origin
+  // iframes are searched too.
   function mediaIn(doc, out) {
     try {
       doc.querySelectorAll("video, audio").forEach(function (m) { out.push(m); });

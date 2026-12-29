@@ -1,6 +1,8 @@
 // TV Tools, isolated world: hands the settings to page.js (main world), lite mode, pausing background videos.
 "use strict";
 (function () {
+  if (self.tvBridge) return;   // here already: it follows the settings by itself
+  self.tvBridge = true;
   var KEY = "__tvtools_cfg";
   var host = location.hostname;
   var current = null;
@@ -26,12 +28,20 @@
   document.addEventListener("tvtools-hello", function () { if (current) push(current); });
 
   // Cloudflare's challenge page in the tab: bg.js switches the site to the Desktop version (Chromium's own user
-  // agent) and reloads it. Cloudflare's frame always sees Chromium's user agent, and the check failed when the site's
-  // requests sent the TV one.
+  // agent), then the page loads again. Cloudflare's frame always sees Chromium's user agent, and the check failed when
+  // the site's requests sent the TV one. By then the challenge page has put its one-time token into the address
+  // (?__cf_chl_rt_tk=...) and takes it out only later: a reload in between kept the old token in the address for the
+  // whole check. So the address the page came with is put back first.
   try {
     var nav = window.top === window && performance.getEntriesByType("navigation")[0];
     if (nav && (nav.serverTiming || []).some(function (t) { return t.name === "chlray"; })) {
-      chrome.runtime.sendMessage({ cfChallenge: true }).catch(function () {});
+      var address = location.href;
+      chrome.runtime.sendMessage({ cfChallenge: true }).then(function (r) {
+        if (!r || r.reload !== true) return;
+        history.replaceState(history.state, "", address);
+        // Not location.reload(): it would send this page as the referrer instead of the one the visit came from.
+        return chrome.runtime.sendMessage({ cfReload: true });
+      }).catch(function () {});
     }
   } catch (e) { /* no navigation timing */ }
 

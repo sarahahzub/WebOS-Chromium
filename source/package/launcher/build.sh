@@ -37,7 +37,7 @@ CC="$ZIG cc -target arm-linux-gnueabi.2.17 -mcpu=cortex_a7 -mfpu=neon -mfloat-ab
 cat > $W/stub.c <<'EOF'
 void wl_display_connect(void) {} void wl_display_roundtrip(void) {} void wl_display_dispatch(void) {}
 void wl_display_flush(void) {} void wl_display_get_fd(void) {} void wl_display_disconnect(void) {}
-void wl_proxy_marshal(void) {} void wl_proxy_marshal_constructor(void) {} void wl_proxy_marshal_constructor_versioned(void) {}
+void wl_proxy_marshal(void) {} void wl_proxy_marshal_constructor(void) {}
 void wl_proxy_add_listener(void) {} void wl_proxy_get_version(void) {} void wl_proxy_destroy(void) {}
 void wl_display_get_error(void) {}
 EOF

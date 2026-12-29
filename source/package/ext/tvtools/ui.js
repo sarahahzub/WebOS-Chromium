@@ -23,6 +23,13 @@ var TV_GROUPS = [
     options: [["auto", "Auto"], ["h264", "H.264 only"]]
   },
   {
+    id: "dolbyVision", title: "Dolby Vision (experimental)", section: "video",
+    help: "For TVs with Dolby Vision only. On: Dolby Vision videos play in Dolby Vision (profiles 5 and 8, videos " +
+      "without copy protection). Off: a Dolby Vision video that also carries HDR10 or HLG plays as that. If a video " +
+      "stays black or loads forever with On, choose Off. Changes apply the next time the browser opens.",
+    options: [["off", "Off"], ["on", "On"]]
+  },
+  {
     id: "screenSaver", title: "Screen saver", section: "video",
     help: "Auto: the TV's screen saver comes on as usual, but not while a video or sound plays. Off: it doesn't come " +
       "on while the browser is in front, for players where Auto doesn't notice the video. On an OLED TV a picture that " +
@@ -33,7 +40,7 @@ var TV_GROUPS = [
     id: "memProfile", title: "Memory profile", section: "memory",
     help: "Full: Chrome's own New Tab page. Medium: a lighter New Tab page with your most visited sites. Saver: " +
       "Medium plus lighter pages (no animations, images load when you scroll to them, muted videos don't start by " +
-      "themselves, slower JavaScript), and memory is freed earlier. Auto picks one for the TV's memory and moves to a " +
+      "themselves), and memory is freed earlier. Auto picks one for the TV's memory and moves to a " +
       "lighter one after two low-memory starts in a row. Choose Auto again to start over. Changes apply the next " +
       "time the browser opens.",
     options: [["auto", "Auto"], ["full", "Full"], ["medium", "Medium"], ["saver", "Saver"]]
@@ -57,7 +64,7 @@ var TV_GROUPS = [
 
 var TV_PROFILE_NAMES = { full: "Full", medium: "Medium", saver: "Saver" };
 
-function tvAutoText(id, hw, h264hw, lowMem, freeMB, settings, profile, profileWhy) {
+function tvAutoText(id, hw, h264hw, lowMem, settings, profile, profileWhy) {
   h264hw = hw && h264hw === true;
   if (id === "discardMinutes") {
     return settings && tvLiteOn(settings, lowMem) ? "Auto = after 10 min (Saver), and when memory is low"
@@ -115,11 +122,15 @@ function tvRender(root, state, opts) {
         seg.appendChild(b);
       });
       row.appendChild(seg);
-      var note = tvAutoText(g.id, state.hardware, state.hwH264, state.lowMem, state.freeMB, state.settings,
-                            state.profile, state.profileWhy);
+      var note = tvAutoText(g.id, state.hardware, state.hwH264, state.lowMem, state.settings, state.profile,
+                            state.profileWhy);
       if (note && String(state.settings[g.id]) === "auto") row.appendChild(tvEl("div", "hint", note));
       if (g.id === "screenSaver" && state.settings.screenSaver === "off")
         row.appendChild(tvEl("div", "hint", "No screen saver while the browser is in front. OLED: mind burn-in."));
+      if (g.id === "dolbyVision" && state.dovi === false)
+        row.appendChild(tvEl("div", "hint", "This TV says it has no Dolby Vision, so On changes nothing."));
+      else if (g.id === "dolbyVision" && state.settings.dolbyVision === "on")
+        row.appendChild(tvEl("div", "hint", "Applies the next time the browser opens."));
       if (g.id === "maxRes" && String(state.settings.maxRes) === "2160")
         row.appendChild(tvEl("div", "hint", "4K may stutter or lag, especially when a video starts."));
       if (g.id === "uaMode" && state.settings.uaMode === "custom") row.appendChild(tvCustomUA(state, opts));

@@ -3,7 +3,7 @@
 
 // The user agent of LG's own webOS TV web runtime, with this browser's Chromium version. Sites such as YouTube
 // recognise "Web0S" / "SmartTV" and serve their TV layout, which is made for the remote.
-var TV_UA = "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 " +
+var TV_UA = "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 " +
   "Safari/537.36 WebAppManager";
 
 var TV_DEFAULTS = {
@@ -15,20 +15,20 @@ var TV_DEFAULTS = {
   customUA: "",
   desktopSites: [],     // host names that always get the normal (desktop) user agent
   googleDesktop: true,  // Google search gets the desktop user agent (with the TV one it drops udm=14, the "Web" filter)
-  memProfile: "auto",   // "auto" | "full" | "medium" | "saver" (2.7.0, replaces Lite mode). run.sh picks the
-                        // profile at start (README "Memory profiles"); Saver includes the old Lite mode.
-  discardMinutes: "auto", // unload background tabs after this many minutes; 0 = never. "auto" (2.5.0): after 30
-                        // minutes (10 with Saver), and the oldest one when the TV runs low on memory
+  memProfile: "auto",   // "auto" | "full" | "medium" | "saver"; run.sh applies it when the browser starts
+  discardMinutes: "auto", // unload background tabs after this many minutes; 0 = never. "auto": after 30 minutes (10 with
+                        // Saver), and the oldest one when the TV runs low on memory
   tabLimit: 0,          // close the least recently used tab above this many tabs; 0 = no limit
   pauseHidden: false,   // pause videos when their tab goes to the background
-  screenSaver: "auto",  // "auto" | "off" (2.6.0): "off" keeps the TV's screen saver away while the browser is in front;
-                        // "auto" = the TV's own screen saver, except while a video or sound plays (the launcher)
-  settingsVersion: 3    // 2 (2.5.0): discardMinutes may be "auto"; 3 (2.7.0): memProfile replaces lite
+  dolbyVision: "off",   // "off" | "on" (experimental): play Dolby Vision as such on TVs that support it; read at the start
+  screenSaver: "auto",  // "auto": the TV's own, except while a video or sound plays (the launcher); "off": none while the
+                        // browser is in front
+  settingsVersion: 3    // 2: discardMinutes may be "auto"; 3: memProfile replaces lite
 };
 
-// Tab unloading for "auto": minutes (Saver / other profiles), and below how many MB available the oldest background tab
-// goes. Chrome's Memory Saver does the time part too, but even its "aggressive" level waits 2 hours. 100 MB: webOS's memory manager closes the whole app at about 60-75 MB available (owner's 43UR7500), and
-// Chrome's own urgent discarding (patch 0064) acts only at critical pressure, below 20 MB (run.sh).
+// Tab unloading for "auto": minutes (Saver / other profiles), and the available memory in MB below which the oldest
+// background tab goes. webOS closes the whole app at about 60-75 MB available, and Chrome's own urgent discarding (patch
+// 0064) starts only below 20 MB (run.sh). Chrome's Memory Saver waits 2 hours even at its "aggressive" level.
 var TV_LITE_DISCARD_MINUTES = 10, TV_DISCARD_MINUTES = 30, TV_LOW_MEMORY_MB = 100;
 
 // true when `host` is `site` or one of its subdomains
@@ -37,7 +37,7 @@ function tvHostIn(host, list) {
 }
 
 // Google's own sites on any country domain (google.com, www.google.de, google.co.uk), not YouTube.
-var TV_GOOGLE_RE = /^([^.\/]+\.)*google\.[a-z]{2,3}(\.[a-z]{2})?$/i;
+var TV_GOOGLE_RE = /^([^./]+\.)*google\.[a-z]{2,3}(\.[a-z]{2})?$/i;
 function tvIsGoogle(host) { return !!host && TV_GOOGLE_RE.test(host); }
 
 // The user agent to send, or null for Chromium's own (desktop) one.
@@ -47,18 +47,15 @@ function tvUserAgent(s) {
   return null;
 }
 
-// What "Auto" means. With the TV's hardware decoder: any codec up to 1080p60 (bigger streams don't fit the TV's
-// memory). With a hardware decoder for H.264 only (webOS 4, NDL API 1): H.264 up to 1080p30; other codecs would be
-// decoded in software, and 1080p VP9/AV1 in software filled an 844 MB TV until webOS closed the app (2026-11-04).
-// Without it (software decoding): H.264 up to 720p30, the only thing the CPU decodes smoothly.
-// Memory profile setting. Settings saved before 2.7.0 have Lite mode instead: On becomes Saver, Off becomes Full,
-// Auto stays Auto (before 1.1.1 Lite mode was false/true; false was the default, so it becomes Auto).
+// Memory profile setting. Older settings have "lite" instead: on becomes Saver, off becomes Full, the rest Auto.
 function tvProfileSetting(s) {
   if (["auto", "full", "medium", "saver"].indexOf(s.memProfile) >= 0) return s.memProfile;
   if (s.lite === true || s.lite === "on") return "saver";
   return s.lite === "off" ? "full" : "auto";
 }
 
+// What "Auto" means. With the TV's hardware decoder: any codec up to 1080p60. With one for H.264 only (webOS 4): H.264 up
+// to 1080p30. Without one: H.264 up to 720p30, which is what the CPU can decode smoothly.
 function tvEffective(s, hardware, host, hwH264, lowMem) {
   var hw = hardware !== false, h264hw = hw && hwH264 === true;
   return {
@@ -74,7 +71,7 @@ function tvEffective(s, hardware, host, hwH264, lowMem) {
 }
 
 // Saver's page tweaks and shorter tab unloading: the Saver profile, or Auto when run.sh chose Saver at start
-// ("lowmem" in hw.json). A change applies to pages at once; the JavaScript part (V8 lite) at the next start.
+// ("lowmem" in hw.json). A change applies to pages at once; the rest of the profile at the next start.
 function tvLiteOn(s, lowMem) {
   var p = tvProfileSetting(s);
   return p === "saver" || (p === "auto" && lowMem === true);
@@ -89,7 +86,7 @@ function tvDiscard(s, lowMem) {
 }
 
 function tvLoad() {
-  return chrome.storage.local.get(["settings", "hardware", "hwH264", "lowMem", "freeMB", "profile", "profileWhy"])
+  return chrome.storage.local.get(["settings", "hardware", "hwH264", "lowMem", "profile", "profileWhy", "dovi"])
       .then(function (r) {
     var s = Object.assign({}, TV_DEFAULTS, r.settings || {});
     s.memProfile = tvProfileSetting(r.settings || {});
@@ -99,8 +96,8 @@ function tvLoad() {
       s.discardMinutes = "auto";
     }
     return { settings: s, hardware: r.hardware !== false, hwH264: r.hwH264 === true, lowMem: r.lowMem === true,
-             freeMB: typeof r.freeMB === "number" ? r.freeMB : null,
-             profile: typeof r.profile === "string" ? r.profile : null, profileWhy: r.profileWhy || "" };
+             profile: typeof r.profile === "string" ? r.profile : null, profileWhy: r.profileWhy || "",
+             dovi: typeof r.dovi === "boolean" ? r.dovi : null };
   });
 }
 

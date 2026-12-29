@@ -1,0 +1,5 @@
+# SC1007: "A= B=x" on one line empties A on purpose.
+# SC1010: status=done is a value, not the end of a loop.
+# SC2010, SC2011: the listed folders hold package and patch files with plain names.
+# SC2164: lib.sh sets -e, so a failed cd ends the script.
+disable=SC1007,SC1010,SC2010,SC2011,SC2164
