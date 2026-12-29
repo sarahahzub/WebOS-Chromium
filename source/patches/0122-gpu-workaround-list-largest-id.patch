@@ -1,0 +1,22 @@
+# why: TVs with a Mali-G52 GPU closed the browser right after every start with the GPU on. The list of GPU
+# driver workarounds has an entry that LG added for this GPU, with ID 9998 in the middle of the list ("Invalid return
+# value when getting GL_TIMESTAMP on O22"). GpuControlList took the ID of the last entry for the largest one (504), and
+# UpdateDriverBugListStats() compares every applied entry with it. The comparison is NotFatalUntil::M159: a line in the
+# log up to 158, the end of the browser since 159.
+#   Check failed: bug_list->max_entry_id() >= id (504 vs. 9998)
+# The largest ID is now looked up.
+diff --git a/src/gpu/config/gpu_control_list.cc b/src/gpu/config/gpu_control_list.cc
+--- a/src/gpu/config/gpu_control_list.cc
++++ b/src/gpu/config/gpu_control_list.cc
+@@ -666,8 +666,9 @@ base::ListValue GpuControlList::Entry::GetFeatureNames(
+ 
+ GpuControlList::GpuControlList(base::span<const Entry> data) : entries_(data) {
+   DCHECK(!entries_.empty());
+-  // Assume the newly last added entry has the largest ID.
+-  max_entry_id_ = entries_.back().id;
++  // chromium-native (patch 0122): the entries are not sorted by ID. LG's engine
++  // has one with ID 9998 in the middle of the list.
++  max_entry_id_ = std::ranges::max_element(entries_, {}, &Entry::id)->id;
+ }
+ 
+ GpuControlList::~GpuControlList() = default;

@@ -1,0 +1,49 @@
+# 0105 webOS: the browser window always has 8 bits per colour channel.
+# why: eglChooseConfig treats the colour sizes as minimums and lists the deepest first. A driver that offers 16 bits per
+# channel therefore gives the window that format (DRM AB48), which LG's compositor announces but shows as black. TVs
+# without such configs are not affected.
+diff --git a/src/ui/ozone/common/egl_util.cc b/src/ui/ozone/common/egl_util.cc
+--- a/src/ui/ozone/common/egl_util.cc
++++ b/src/ui/ozone/common/egl_util.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "ui/ozone/common/egl_util.h"
+ 
++#include <vector>
++
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
+ #include "base/path_service.h"
+@@ -186,13 +188,29 @@ EGLConfig ChooseEGLConfig(EGLDisplay display, const int32_t* attributes) {
+     return nullptr;
+   }
+ 
+-  EGLConfig config;
+-  if (!eglChooseConfig(display, attributes, &config, 1, &num_configs)) {
++  std::vector<EGLConfig> configs(num_configs);
++  if (!eglChooseConfig(display, attributes, configs.data(), num_configs,
++                       &num_configs) ||
++      num_configs == 0) {
+     LOG(ERROR) << "eglChooseConfig failed with error "
+                << GetLastEGLErrorString();
+     return nullptr;
+   }
+-  return config;
++  configs.resize(num_configs);
++  // chromium-native (patch 0105): the sizes asked for are minimums and EGL
++  // lists the deepest colours first, so a driver that has them gives a window
++  // with 16 bits per channel, which LG's compositor shows as black. Take the
++  // first one with 8 bits per channel.
++  for (EGLConfig config : configs) {
++    EGLint red = 0, green = 0, blue = 0;
++    if (eglGetConfigAttrib(display, config, EGL_RED_SIZE, &red) &&
++        eglGetConfigAttrib(display, config, EGL_GREEN_SIZE, &green) &&
++        eglGetConfigAttrib(display, config, EGL_BLUE_SIZE, &blue) && red == 8 &&
++        green == 8 && blue == 8) {
++      return config;
++    }
++  }
++  return configs[0];
+ }
+ 
+ }  // namespace ui
