@@ -1,0 +1,80 @@
+# 0107 webOS: a script that changes a focused text field no longer lays out the page every time.
+# why: Neva reports the field's text to the TV's keyboard on every change of the caret outside of key presses. Reading it
+# needs the layout of the whole page, so a page that fills a focused field and changes its list in one go (forms,
+# to-do lists, search suggestions) is laid out once per change. The report now goes out once, right after the script.
+# Typing with the remote or the keyboard is still reported at once.
+diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/render_frame_impl.cc
+--- a/src/content/renderer/render_frame_impl.cc
++++ b/src/content/renderer/render_frame_impl.cc
+@@ -4733,25 +4733,40 @@ void RenderFrameImpl::AbortClientNavigationImpl(bool for_new_navigation) {
+   navigation_client_impl_.reset();
+ }
+ 
++#if BUILDFLAG(IS_NEVA_APPRUNTIME)
++void RenderFrameImpl::SyncScriptSelection() {
++  script_selection_sync_pending_ = false;
++  if (!frame_ || !frame_->GetInputMethodController()) {
++    return;
++  }
++  WebRange selection =
++      frame_->GetInputMethodController()->GetSelectionOffsets();
++  // A selection with text was reported by the usual way.
++  if (selection.IsNull() || !selection.IsEmpty()) {
++    return;
++  }
++  gfx::Range range(selection.StartOffset(), selection.EndOffset());
++  std::u16string text =
++      frame_->RangeAsText(WebRange(0, kExtraCharsBeforeAndAfterSelection + 1))
++          .Utf16();
++  SetSelectedText(text, 0, range);
++}
++#endif
++
+ void RenderFrameImpl::DidChangeSelection(bool is_empty_selection,
+                                          blink::SyncCondition force_sync) {
+ #if BUILDFLAG(IS_NEVA_APPRUNTIME)
+-  if (is_empty_selection &&
++  // chromium-native (patch 0107): Neva tells the TV's keyboard the text of a
++  // focused field when a script changes it. Reading the text needs the page's
++  // layout, so it is done once after the script, not for every change.
++  if (is_empty_selection && !script_selection_sync_pending_ &&
+       !GetLocalRootWebFrameWidget()->HandlingInputEvent() &&
+       !GetLocalRootWebFrameWidget()->HasImeEventGuard()) {
+-    WebRange selection =
+-        frame_->GetInputMethodController()->GetSelectionOffsets();
+-    if (selection.IsNull())
+-      return;
+-
+-    gfx::Range range =
+-        gfx::Range(selection.StartOffset(), selection.EndOffset());
+-    std::u16string text =
+-        frame_
+-        ->RangeAsText(WebRange(0, kExtraCharsBeforeAndAfterSelection + 1))
+-        .Utf16();
+-
+-    SetSelectedText(text, 0, range);
++    script_selection_sync_pending_ = true;
++    GetTaskRunner(blink::TaskType::kInternalUserInteraction)
++        ->PostTask(FROM_HERE,
++                   base::BindOnce(&RenderFrameImpl::SyncScriptSelection,
++                                  weak_factory_.GetWeakPtr()));
+   }
+ #endif
+   if (!GetLocalRootWebFrameWidget()->HandlingInputEvent() &&
+diff --git a/src/content/renderer/render_frame_impl.h b/src/content/renderer/render_frame_impl.h
+--- a/src/content/renderer/render_frame_impl.h
++++ b/src/content/renderer/render_frame_impl.h
+@@ -1290,6 +1290,13 @@ class CONTENT_EXPORT RenderFrameImpl
+   DidCompleteResponseCallback did_complete_response_callback_;
+   DidCancelResponseCallback did_cancel_response_callback_;
+ 
++#if BUILDFLAG(IS_NEVA_APPRUNTIME)
++  // chromium-native (patch 0107): reports the text of a focused field that a
++  // script changed, once per task.
++  void SyncScriptSelection();
++  bool script_selection_sync_pending_ = false;
++#endif
++
+   // The text selection the last time DidChangeSelection got called. May contain
+   // additional characters before and after the selected text, for IMEs. The
+   // portion of this string that is the actual selected text starts at index

@@ -1,0 +1,538 @@
+# why: TV Tools set the user agent of websites with a declarativeNetRequest rule. As soon as one extension has that
+# permission, Chromium passes every request of every page through its main thread, with two extra round trips for each.
+# On recorded sites the main thread has 12-18 % less to do without it.
+# The engine sets the user agent itself now. An extension gives it together with the sites that keep the browser's own
+# (chrome.privacy.network.siteUserAgent, stored like every setting an extension controls and active before the first
+# page). Requests, navigator.userAgent, web sockets, workers and "Save link as" of a site all show the same one.
+diff --git a/src/chrome/browser/extensions/pref_mapping.cc b/src/chrome/browser/extensions/pref_mapping.cc
+--- a/src/chrome/browser/extensions/pref_mapping.cc
++++ b/src/chrome/browser/extensions/pref_mapping.cc
+@@ -75,6 +75,8 @@ const PrefMappingEntry kMappings[] = {
+      APIPermissionID::kPrivacy},
+     {"searchSuggestEnabled", prefs::kSearchSuggestEnabled,
+      APIPermissionID::kPrivacy, APIPermissionID::kPrivacy},
++    {"siteUserAgent", prefs::kSiteUserAgent, APIPermissionID::kPrivacy,
++     APIPermissionID::kPrivacy},
+     {"spellingServiceEnabled", spellcheck::prefs::kSpellCheckUseSpellingService,
+      APIPermissionID::kPrivacy, APIPermissionID::kPrivacy},
+     {"thirdPartyCookiesAllowed", prefs::kCookieControlsMode,
+diff --git a/src/chrome/browser/renderer_preferences_util.cc b/src/chrome/browser/renderer_preferences_util.cc
+--- a/src/chrome/browser/renderer_preferences_util.cc
++++ b/src/chrome/browser/renderer_preferences_util.cc
+@@ -29,6 +29,7 @@
+ #include "components/universal_optout/prefs.h"
+ #include "content/public/browser/renderer_preferences_util.h"
+ #include "media/media_buildflags.h"
++#include "net/http/http_util.h"
+ #include "third_party/blink/public/common/peerconnection/webrtc_ip_handling_policy.h"
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+ #include "third_party/blink/public/mojom/peerconnection/webrtc_ip_handling_policy.mojom.h"
+@@ -168,6 +169,23 @@ void UpdateFromSystemSettings(blink::RendererPreferences* prefs,
+   prefs->enable_encrypted_media =
+       pref_service->GetBoolean(prefs::kEnableEncryptedMedia);
+ 
++  // chromium-native (patch 0129)
++  const base::DictValue& site_user_agent =
++      pref_service->GetDict(prefs::kSiteUserAgent);
++  const std::string* user_agent = site_user_agent.FindString("userAgent");
++  prefs->site_user_agent =
++      user_agent && net::HttpUtil::IsValidHeaderValue(*user_agent)
++          ? *user_agent
++          : std::string();
++  prefs->site_user_agent_exceptions.clear();
++  if (const base::ListValue* except = site_user_agent.FindList("except")) {
++    for (const base::Value& site : *except) {
++      if (site.is_string()) {
++        prefs->site_user_agent_exceptions.push_back(site.GetString());
++      }
++    }
++  }
++
+   prefs->webrtc_ip_handling_policy = blink::ToWebRTCIPHandlingPolicy(
+       pref_service->GetString(prefs::kWebRTCIPHandlingPolicy));
+ 
+diff --git a/src/chrome/browser/ui/browser_ui_prefs.cc b/src/chrome/browser/ui/browser_ui_prefs.cc
+--- a/src/chrome/browser/ui/browser_ui_prefs.cc
++++ b/src/chrome/browser/ui/browser_ui_prefs.cc
+@@ -157,6 +157,7 @@ void RegisterBrowserUserPrefs(user_prefs::PrefRegistrySyncable* registry) {
+   registry->RegisterBooleanPref(prefs::kPrintPreviewUseSystemDefaultPrinter,
+                                 false);
+ #endif
++  registry->RegisterDictionaryPref(prefs::kSiteUserAgent);
+   registry->RegisterStringPref(prefs::kWebRTCIPHandlingPolicy,
+                                blink::kWebRTCIPHandlingDefault);
+   registry->RegisterListPref(prefs::kWebRTCIPHandlingUrl, base::ListValue());
+diff --git a/src/chrome/browser/ui/prefs/pref_watcher.cc b/src/chrome/browser/ui/prefs/pref_watcher.cc
+--- a/src/chrome/browser/ui/prefs/pref_watcher.cc
++++ b/src/chrome/browser/ui/prefs/pref_watcher.cc
+@@ -141,6 +141,7 @@ PrefWatcher::PrefWatcher(Profile* profile) : profile_(profile) {
+                                      renderer_callback);
+   profile_pref_change_registrar_.Add(prefs::kEnableEncryptedMedia,
+                                      renderer_callback);
++  profile_pref_change_registrar_.Add(prefs::kSiteUserAgent, renderer_callback);
+   profile_pref_change_registrar_.Add(prefs::kWebRTCIPHandlingPolicy,
+                                      renderer_callback);
+   profile_pref_change_registrar_.Add(prefs::kWebRTCIPHandlingUrl,
+diff --git a/src/chrome/common/extensions/api/privacy.json b/src/chrome/common/extensions/api/privacy.json
+--- a/src/chrome/common/extensions/api/privacy.json
++++ b/src/chrome/common/extensions/api/privacy.json
+@@ -53,6 +53,17 @@
+             "value": ["networkPredictionEnabled", {"type":"boolean"}],
+             "description": "If enabled, Chrome attempts to speed up your web browsing experience by pre-resolving DNS entries, preemptively opening TCP and SSL connections to servers, and preloading pages. Disabling this preference overrides site owners' ability to speculatively load content (such as prefetching or prerendering via the <a href='https://developer.mozilla.org/docs/Web/API/Speculation_Rules_API'>Speculation Rules API</a>). It does not affect webpage-initiated preconnects or DNS prefetches. This preference's value is a boolean, defaulting to <code>true</code>."
+           },
++          "siteUserAgent": {
++            "$ref": "types.ChromeSetting",
++            "value": ["siteUserAgent", {
++              "type": "object",
++              "properties": {
++                "userAgent": {"type": "string"},
++                "except": {"type": "array", "optional": true, "items": {"type": "string"}}
++              }
++            }],
++            "description": "The user agent of websites and their workers, in requests and in scripts, in place of the browser's own. Hosts in <code>except</code> and their subdomains keep the browser's own; <code>name.*</code> stands for the name under any public suffix. A page keeps the user agent it was loaded with until the next navigation."
++          },
+           "webRTCIPHandlingPolicy": {
+             "$ref": "types.ChromeSetting",
+             "value": ["webRTCIPHandlingPolicy", {"$ref":"IPHandlingPolicy"}],
+diff --git a/src/chrome/common/pref_names.h b/src/chrome/common/pref_names.h
+--- a/src/chrome/common/pref_names.h
++++ b/src/chrome/common/pref_names.h
+@@ -972,6 +972,11 @@ inline constexpr char kPushMessagingUnsubscribedEntriesList[] =
+ inline constexpr char kGCMProductCategoryForSubtypes[] =
+     "gcm.product_category_for_subtypes";
+ 
++// chromium-native (patch 0129): the user agent websites get in place of the
++// browser's own: {"userAgent": string, "except": [host names]}. Set by
++// extensions (chrome.privacy.network.siteUserAgent).
++inline constexpr char kSiteUserAgent[] = "site_user_agent";
++
+ // Define the IP handling policy override that WebRTC should follow. When not
+ // set, it defaults to "default".
+ inline constexpr char kWebRTCIPHandlingPolicy[] = "webrtc.ip_handling_policy";
+diff --git a/src/content/browser/download/download_manager_impl.cc b/src/content/browser/download/download_manager_impl.cc
+--- a/src/content/browser/download/download_manager_impl.cc
++++ b/src/content/browser/download/download_manager_impl.cc
+@@ -1682,6 +1682,14 @@ void DownloadManagerImpl::BeginResourceDownloadOnChecksComplete(
+       tab_url = entry->GetURL();
+       tab_referrer_url = entry->GetReferrer().url;
+     }
++    // chromium-native (patch 0129): "Save link as" sends the site's user agent.
++    if (const std::string_view user_agent =
++            web_contents->GetMutableRendererPrefs()->GetSiteUserAgent(
++                url::SchemeHostPort(params->url()));
++        !user_agent.empty()) {
++      params->add_request_header(net::HttpRequestHeaders::kUserAgent,
++                                 std::string(user_agent));
++    }
+   }
+ 
+   DCHECK_EQ(params->url().SchemeIsBlob(), bool{blob_url_loader_factory});
+diff --git a/src/content/browser/preloading/prefetch/prefetch_resource_request_utils.cc b/src/content/browser/preloading/prefetch/prefetch_resource_request_utils.cc
+--- a/src/content/browser/preloading/prefetch/prefetch_resource_request_utils.cc
++++ b/src/content/browser/preloading/prefetch/prefetch_resource_request_utils.cc
+@@ -20,14 +20,17 @@
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/client_hints.h"
++#include "content/public/browser/content_browser_client.h"
+ #include "content/public/browser/frame_accept_header.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_delegate.h"
++#include "content/public/common/content_client.h"
+ #include "content/public/common/content_features.h"
+ #include "services/network/public/cpp/client_hints.h"
+ #include "services/network/public/cpp/http_request_headers_update_params.h"
+ #include "third_party/blink/public/common/client_hints/client_hints.h"
+ #include "third_party/blink/public/common/navigation/preloading_headers.h"
++#include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+ #include "url/origin.h"
+ 
+ namespace content {
+@@ -291,12 +294,32 @@ bool ShouldApplyUserAgentOverride(const GURL& request_url,
+   return nav_controller.ShouldOverrideUserAgentInNextNavigation(option);
+ }
+ 
++// chromium-native (patch 0129): the user agent set for sites in place of the
++// browser's own
++// (`RendererPreferences::site_user_agent`), or an empty string.
++std::string GetSiteUserAgent(const url::Origin& origin,
++                             const PrefetchRequest& prefetch_request) {
++  WebContents* referring_web_contents =
++      prefetch_request.referring_web_contents().get();
++  return referring_web_contents
++             ? std::string(referring_web_contents->GetMutableRendererPrefs()
++                               ->GetSiteUserAgent(
++                                   origin.GetTupleOrPrecursorTupleIfOpaque()))
++             : std::string();
++}
++
+ // Adds the `User-Agent` header by UA override from WebContents if applicable.
+ void MaybeApplyOverrideForWebContentsUserAgentHeader(
+     net::HttpRequestHeaders& request_headers,
+     const GURL& request_url,
+     const PrefetchRequest& prefetch_request) {
+   if (!ShouldApplyUserAgentOverride(request_url, prefetch_request)) {
++    if (std::string user_agent = GetSiteUserAgent(
++            url::Origin::Create(request_url), prefetch_request);
++        !user_agent.empty()) {
++      request_headers.SetHeader(net::HttpRequestHeaders::kUserAgent,
++                                std::move(user_agent));
++    }
+     return;
+   }
+   WebContents* referring_web_contents =
+@@ -345,7 +368,8 @@ void AddClientHintsHeaders(net::HttpRequestHeaders& request_headers,
+                             : nullptr;
+ 
+   // TODO(crbug.com/41497015): Consider supporting UA override mode here.
+-  const bool is_ua_override_on = false;
++  const bool is_ua_override_on =
++      !GetSiteUserAgent(origin, prefetch_request).empty();
+   net::HttpRequestHeaders client_hints_headers;
+   if (prefetch_request.is_javascript_enabled()) {
+     // Add Client Hints headers
+@@ -619,6 +643,16 @@ network::HttpRequestHeadersUpdateParams PrepareRedirectHeadersForPrefetch(
+   // TODO(crbug.com/441612842): Support User-Agent overrides, which is applied
+   // for the initial request by
+   // `MaybeApplyOverrideForWebContentsUserAgentHeader()`.
++  if (WebContents* contents = prefetch_request.referring_web_contents().get();
++      contents &&
++      !contents->GetMutableRendererPrefs()->site_user_agent.empty()) {
++    std::string user_agent =
++        GetSiteUserAgent(request_url_origin, prefetch_request);
++    headers_update_params.modified_headers.SetHeader(
++        net::HttpRequestHeaders::kUserAgent,
++        user_agent.empty() ? GetContentClient()->browser()->GetUserAgent()
++                           : std::move(user_agent));
++  }
+ 
+   // ------------------------------------------------------------------------
+   // [2] Client Hints:
+diff --git a/src/content/browser/renderer_host/navigation_request.cc b/src/content/browser/renderer_host/navigation_request.cc
+--- a/src/content/browser/renderer_host/navigation_request.cc
++++ b/src/content/browser/renderer_host/navigation_request.cc
+@@ -2148,7 +2148,7 @@ NavigationRequest::NavigationRequest(
+       net::HttpRequestHeaders client_hints_headers;
+       AddNavigationRequestClientHintsHeaders(
+           GetTentativeOriginAtRequestTime(), &client_hints_headers,
+-          browser_context, client_hints_delegate, is_overriding_user_agent(),
++          browser_context, client_hints_delegate, HasUserAgentOverride(),
+           frame_tree_node_, commit_params_->frame_policy.container_policy,
+           common_params_->url);
+       headers.MergeFrom(client_hints_headers);
+@@ -6852,7 +6852,7 @@ void NavigationRequest::OnRedirectChecksComplete(
+ 
+     AddNavigationRequestClientHintsHeaders(
+         GetTentativeOriginAtRequestTime(), &client_hints_extra_headers,
+-        browser_context, client_hints_delegate, is_overriding_user_agent(),
++        browser_context, client_hints_delegate, HasUserAgentOverride(),
+         frame_tree_node_, commit_params_->frame_policy.container_policy,
+         common_params_->url);
+     headers_update_params.modified_headers.MergeFrom(
+@@ -11396,7 +11396,7 @@ void NavigationRequest::SetIsOverridingUserAgent(bool override_ua) {
+   if (client_hints_delegate) {
+     UpdateNavigationRequestClientUaHeaders(
+         GetTentativeOriginAtRequestTime(), client_hints_delegate,
+-        is_overriding_user_agent(), frame_tree_node_, &headers,
++        HasUserAgentOverride(), frame_tree_node_, &headers,
+         common_params_->url);
+   }
+   headers.SetHeader(net::HttpRequestHeaders::kUserAgent,
+@@ -11883,12 +11883,23 @@ NavigationRequest::BuildClientSecurityStateForCommittedDocument() {
+ }
+ 
+ std::string NavigationRequest::GetUserAgentOverride() {
+-  return is_overriding_user_agent()
+-             ? frame_tree_node_->navigator()
+-                   .GetDelegate()
+-                   ->GetUserAgentOverride(frame_tree_node_->frame_tree())
+-                   .ua_string_override
+-             : std::string();
++  if (is_overriding_user_agent()) {
++    return frame_tree_node_->navigator()
++        .GetDelegate()
++        ->GetUserAgentOverride(frame_tree_node_->frame_tree())
++        .ua_string_override;
++  }
++  // chromium-native (patch 0129)
++  RenderViewHostImpl* render_view_host =
++      frame_tree_node_->current_frame_host()->render_view_host();
++  return std::string(
++      render_view_host->GetDelegate()
++          ->GetRendererPrefs(render_view_host)
++          .GetSiteUserAgent(url::SchemeHostPort(common_params_->url)));
++}
++
++bool NavigationRequest::HasUserAgentOverride() {
++  return is_overriding_user_agent() || !GetUserAgentOverride().empty();
+ }
+ 
+ NavigationControllerImpl* NavigationRequest::GetNavigationController() const {
+diff --git a/src/content/browser/renderer_host/navigation_request.h b/src/content/browser/renderer_host/navigation_request.h
+--- a/src/content/browser/renderer_host/navigation_request.h
++++ b/src/content/browser/renderer_host/navigation_request.h
+@@ -2621,6 +2621,8 @@ class CONTENT_EXPORT NavigationRequest
+ 
+   // Returns the user-agent override, or an empty string if one isn't set.
+   std::string GetUserAgentOverride();
++  // chromium-native (patch 0129): whether one is set.
++  bool HasUserAgentOverride();
+ 
+   mojo::PendingRemote<network::mojom::CookieAccessObserver>
+   CreateCookieAccessObserver();
+diff --git a/src/content/browser/service_worker/embedded_worker_instance.cc b/src/content/browser/service_worker/embedded_worker_instance.cc
+--- a/src/content/browser/service_worker/embedded_worker_instance.cc
++++ b/src/content/browser/service_worker/embedded_worker_instance.cc
+@@ -58,6 +58,7 @@
+ #include "services/network/public/mojom/client_security_state.mojom.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/service_worker/embedded_worker_status.h"
++#include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+ #include "third_party/blink/public/mojom/loader/url_loader_factory_bundle.mojom.h"
+ #include "third_party/blink/public/mojom/renderer_preference_watcher.mojom.h"
+ #include "third_party/blink/public/mojom/service_worker/service_worker_object.mojom.h"
+@@ -411,6 +412,14 @@ void EmbeddedWorkerInstance::Start(
+   params->renderer_preferences = blink::RendererPreferences();
+   UpdateRendererPreferencesForWorkerHelper(
+       context_->wrapper()->browser_context(), &params->renderer_preferences);
++  // chromium-native (patch 0129)
++  if (const std::string_view user_agent =
++          params->renderer_preferences.GetSiteUserAgent(
++              url::SchemeHostPort(params->script_url));
++      !user_agent.empty()) {
++    params->user_agent = std::string(user_agent);
++    params->ua_metadata = blink::UserAgentMetadata();
++  }
+ 
+   {
+     // Create a RendererPreferenceWatcher to observe updates in the preferences.
+diff --git a/src/content/browser/service_worker/service_worker_loader_helpers.cc b/src/content/browser/service_worker/service_worker_loader_helpers.cc
+--- a/src/content/browser/service_worker/service_worker_loader_helpers.cc
++++ b/src/content/browser/service_worker/service_worker_loader_helpers.cc
+@@ -300,6 +300,12 @@ network::ResourceRequest CreateRequestForServiceWorkerScript(
+       &request.headers, &browser_context,
+       /*should_update_existing_headers=*/false, renderer_preferences,
+       /*is_for_worker_script=*/true);
++  // chromium-native (patch 0129)
++  if (const std::string_view user_agent = renderer_preferences.GetSiteUserAgent(
++          url::SchemeHostPort(script_url));
++      !user_agent.empty()) {
++    request.headers.SetHeader(net::HttpRequestHeaders::kUserAgent, user_agent);
++  }
+ 
+   // Set the accept header to '*/*'.
+   // https://fetch.spec.whatwg.org/#concept-fetch
+diff --git a/src/content/browser/worker_host/shared_worker_host.cc b/src/content/browser/worker_host/shared_worker_host.cc
+--- a/src/content/browser/worker_host/shared_worker_host.cc
++++ b/src/content/browser/worker_host/shared_worker_host.cc
+@@ -376,6 +376,14 @@ void SharedWorkerHost::Start(
+   auto renderer_preferences = blink::RendererPreferences();
+   UpdateRendererPreferencesForWorkerHelper(
+       GetProcessHost()->GetBrowserContext(), &renderer_preferences);
++  // chromium-native (patch 0129)
++  std::string user_agent(renderer_preferences.GetSiteUserAgent(
++      url::SchemeHostPort(instance_.url())));
++  blink::UserAgentMetadata ua_metadata;
++  if (user_agent.empty()) {
++    user_agent = GetContentClient()->browser()->GetUserAgent();
++    ua_metadata = GetContentClient()->browser()->GetUserAgentMetadata();
++  }
+ 
+   // Create a RendererPreferenceWatcher to observe updates in the preferences.
+   mojo::PendingRemote<blink::mojom::RendererPreferenceWatcher> watcher_remote;
+@@ -472,12 +480,10 @@ void SharedWorkerHost::Start(
+       std::move(info), token_, instance_.creator_storage_key(),
+       instance_.worker_storage_key().origin(),
+       creator_policy_container_host_->policies().is_web_secure_context,
+-      GetContentClient()->browser()->GetUserAgent(),
+-      GetContentClient()->browser()->GetUserAgentMetadata(),
+-      devtools_handle_->pause_on_start(), devtools_handle_->dev_tools_token(),
+-      std::move(renderer_preferences), std::move(preference_watcher_receiver),
+-      std::move(content_settings), std::move(container_info),
+-      std::move(result.main_script_load_params),
++      user_agent, ua_metadata, devtools_handle_->pause_on_start(),
++      devtools_handle_->dev_tools_token(), std::move(renderer_preferences),
++      std::move(preference_watcher_receiver), std::move(content_settings),
++      std::move(container_info), std::move(result.main_script_load_params),
+       std::move(result.subresource_loader_factories), std::move(controller),
+       policy_container_host->CreatePolicyContainerForBlink(),
+       receiver_.BindNewPipeAndPassRemote(), std::move(worker_receiver_),
+diff --git a/src/content/browser/worker_host/worker_script_fetcher.cc b/src/content/browser/worker_host/worker_script_fetcher.cc
+--- a/src/content/browser/worker_host/worker_script_fetcher.cc
++++ b/src/content/browser/worker_host/worker_script_fetcher.cc
+@@ -124,6 +124,13 @@ void AddAdditionalRequestHeaders(network::ResourceRequest* resource_request,
+       &resource_request->headers, browser_context,
+       /*should_update_existing_headers=*/false, renderer_preferences,
+       /*is_for_worker_script=*/true);
++  // chromium-native (patch 0129)
++  if (const std::string_view user_agent = renderer_preferences.GetSiteUserAgent(
++          url::SchemeHostPort(resource_request->url));
++      !user_agent.empty()) {
++    resource_request->headers.SetHeaderIfMissing(
++        net::HttpRequestHeaders::kUserAgent, user_agent);
++  }
+ }
+ 
+ // Build `PolicyContainerPolicies` from the worker script response headers or
+diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/render_frame_impl.cc
+--- a/src/content/renderer/render_frame_impl.cc
++++ b/src/content/renderer/render_frame_impl.cc
+@@ -5270,6 +5270,16 @@ blink::WebString RenderFrameImpl::UserAgentOverride() {
+                                    .user_agent_override.ua_string_override);
+   }
+ 
++  // chromium-native (patch 0129)
++  const blink::RendererPreferences& prefs =
++      GetWebView()->GetRendererPreferences();
++  if (!prefs.site_user_agent.empty()) {
++    // about:blank and srcdoc documents have their creator's origin.
++    return WebString::FromUtf8(
++        prefs.GetSiteUserAgent(url::Origin(frame_->GetSecurityOrigin())
++                                   .GetTupleOrPrecursorTupleIfOpaque()));
++  }
++
+   return blink::WebString();
+ }
+ 
+diff --git a/src/third_party/blink/common/renderer_preferences/renderer_preferences.cc b/src/third_party/blink/common/renderer_preferences/renderer_preferences.cc
+--- a/src/third_party/blink/common/renderer_preferences/renderer_preferences.cc
++++ b/src/third_party/blink/common/renderer_preferences/renderer_preferences.cc
+@@ -5,6 +5,9 @@
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+ 
+ #include "build/build_config.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "url/scheme_host_port.h"
++#include "url/url_constants.h"
+ 
+ namespace blink {
+ 
+@@ -23,4 +26,33 @@ RendererPreferences& RendererPreferences::operator=(
+ RendererPreferences& RendererPreferences::operator=(
+     RendererPreferences&& other) = default;
+ 
++std::string_view RendererPreferences::GetSiteUserAgent(
++    const url::SchemeHostPort& site) const {
++  if (site_user_agent.empty() || (site.scheme() != url::kHttpsScheme &&
++                                  site.scheme() != url::kHttpScheme)) {
++    return {};
++  }
++  for (std::string_view name : site_user_agent_exceptions) {
++    std::string_view host = site.host();
++    if (name.ends_with(".*")) {
++      // The name under any public suffix: google.com, www.google.co.uk.
++      namespace rcd = net::registry_controlled_domains;
++      const std::optional<std::string_view> suffix =
++          rcd::GetCanonicalHostRegistry(host, rcd::EXCLUDE_UNKNOWN_REGISTRIES,
++                                        rcd::EXCLUDE_PRIVATE_REGISTRIES);
++      if (!suffix || suffix->empty() || suffix->size() >= host.size()) {
++        continue;
++      }
++      host.remove_suffix(suffix->size() + 1);
++      name.remove_suffix(2);
++    }
++    if (!name.empty() && host.ends_with(name) &&
++        (host.size() == name.size() ||
++         host[host.size() - name.size() - 1] == '.')) {
++      return {};
++    }
++  }
++  return site_user_agent;
++}
++
+ }  // namespace blink
+diff --git a/src/third_party/blink/common/renderer_preferences/renderer_preferences_mojom_traits.cc b/src/third_party/blink/common/renderer_preferences/renderer_preferences_mojom_traits.cc
+--- a/src/third_party/blink/common/renderer_preferences/renderer_preferences_mojom_traits.cc
++++ b/src/third_party/blink/common/renderer_preferences/renderer_preferences_mojom_traits.cc
+@@ -74,6 +74,11 @@ bool StructTraits<blink::mojom::RendererPreferencesDataView,
+   if (!data.ReadUserAgentOverride(&out->user_agent_override))
+     return false;
+ 
++  if (!data.ReadSiteUserAgent(&out->site_user_agent) ||
++      !data.ReadSiteUserAgentExceptions(&out->site_user_agent_exceptions)) {
++    return false;
++  }
++
+   if (!data.ReadAcceptLanguages(&out->accept_languages))
+     return false;
+ 
+diff --git a/src/third_party/blink/public/common/renderer_preferences/renderer_preferences.h b/src/third_party/blink/public/common/renderer_preferences/renderer_preferences.h
+--- a/src/third_party/blink/public/common/renderer_preferences/renderer_preferences.h
++++ b/src/third_party/blink/public/common/renderer_preferences/renderer_preferences.h
+@@ -9,6 +9,7 @@
+ 
+ #include <optional>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/time/time.h"
+@@ -20,6 +21,10 @@
+ #include "ui/events/keycodes/keyboard_codes.h"
+ #include "ui/gfx/font_render_params.h"
+ 
++namespace url {
++class SchemeHostPort;
++}
++
+ namespace blink {
+ 
+ // Note: these must match the values in renderer_preferences.mojom.
+@@ -66,6 +71,8 @@ struct BLINK_COMMON_EXPORT RendererPreferences {
+   uint16_t webrtc_udp_max_port{0};
+   std::vector<std::string> webrtc_local_ips_allowed_urls;
+   UserAgentOverride user_agent_override;
++  std::string site_user_agent;
++  std::vector<std::string> site_user_agent_exceptions;
+   std::string accept_languages;
+   bool send_subresource_notification{false};
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+@@ -121,6 +128,11 @@ struct BLINK_COMMON_EXPORT RendererPreferences {
+   ~RendererPreferences();
+   RendererPreferences& operator=(const RendererPreferences& other);
+   RendererPreferences& operator=(RendererPreferences&& other);
++
++  // chromium-native (patch 0129): what documents and workers of `site` send and
++  // show as their user agent because of `site_user_agent`. Empty: the browser's
++  // own.
++  std::string_view GetSiteUserAgent(const url::SchemeHostPort& site) const;
+ };
+ 
+ }  // namespace blink
+diff --git a/src/third_party/blink/public/common/renderer_preferences/renderer_preferences_mojom_traits.h b/src/third_party/blink/public/common/renderer_preferences/renderer_preferences_mojom_traits.h
+--- a/src/third_party/blink/public/common/renderer_preferences/renderer_preferences_mojom_traits.h
++++ b/src/third_party/blink/public/common/renderer_preferences/renderer_preferences_mojom_traits.h
+@@ -173,6 +173,16 @@ struct BLINK_COMMON_EXPORT
+     return data.user_agent_override;
+   }
+ 
++  static const std::string& site_user_agent(
++      const ::blink::RendererPreferences& data) {
++    return data.site_user_agent;
++  }
++
++  static const std::vector<std::string>& site_user_agent_exceptions(
++      const ::blink::RendererPreferences& data) {
++    return data.site_user_agent_exceptions;
++  }
++
+   static const std::string& accept_languages(
+       const ::blink::RendererPreferences& data) {
+     return data.accept_languages;
+diff --git a/src/third_party/blink/public/mojom/renderer_preferences.mojom b/src/third_party/blink/public/mojom/renderer_preferences.mojom
+--- a/src/third_party/blink/public/mojom/renderer_preferences.mojom
++++ b/src/third_party/blink/public/mojom/renderer_preferences.mojom
+@@ -122,6 +122,13 @@ struct RendererPreferences {
+   // being overridden for the current navigation.
+   UserAgentOverride user_agent_override;
+ 
++  // chromium-native (patch 0129): the user agent for the documents and workers
++  // of http and https sites, in place of the browser's own. Empty: none. User agent client hints are left
++  // out with it. Not for the hosts named in `site_user_agent_exceptions` and
++  // their subdomains; "name.*" stands for the name under any public suffix.
++  string site_user_agent;
++  array<string> site_user_agent_exceptions;
++
+   // The accept-languages of the browser, comma-separated.
+   string accept_languages;
+ 

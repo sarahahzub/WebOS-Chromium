@@ -1,0 +1,39 @@
+# why: The program was linked without optimisation across source files, because Linux's settings for it made it 13 MB
+# bigger. Android's small builds use it with a low limit for what is copied between files and with the inliner that was
+# trained for size on 32-bit ARM. The same settings are used here: hot functions still get everything they call (that is
+# where the speed comes from), everything else stays small. Needs thin_lto_enable_optimizations = true in args.gn.
+diff --git a/src/build/config/compiler/BUILD.gn b/src/build/config/compiler/BUILD.gn
+--- a/src/build/config/compiler/BUILD.gn
++++ b/src/build/config/compiler/BUILD.gn
+@@ -871,7 +871,7 @@ config("compiler") {
+         # FIXME(inglorion): maybe tune these?
+         # TODO(b/271459198): Revert limit on amd64 to 30 when fixed.
+         import_instr_limit = 20
+-      } else if (is_android && optimize_for_size) {
++      } else if ((is_android || is_webos) && optimize_for_size) {
+         # TODO(crbug.com/40219076): Investigate if we can get the > 6% perf win
+         # of import_instr_limit 30 with a binary size hit smaller than ~2 MiB.
+         import_instr_limit = 5
+@@ -880,6 +880,22 @@ config("compiler") {
+       }
+ 
+       ldflags += [ "-Wl,-mllvm,-import-instr-limit=$import_instr_limit" ]
++      if (is_webos) {
++        ldflags += [
++          # chromium-native (patch 0130): the inliner model trained for the size
++          # of 32-bit ARM code, except in functions the profile does not call
++          # cold.
++          "-Wl,-mllvm,-enable-ml-inliner=release",
++          "-Wl,-mllvm,-ml-inliner-model-selector=arm32-size",
++          "-Wl,-mllvm,-ml-inliner-skip-policy=if-caller-not-cold",
++          # Up to 300 (hot) and 3000 (critical) instructions instead of 5.
++          "-Wl,-mllvm,-import-hot-multiplier=60",
++          "-Wl,-mllvm,-import-critical-multiplier=600",
++          # Local functions used from other files are named after their file,
++          # not after a hash, so that the function order (patch 0088) has them.
++          "-Wl,-mllvm,-use-source-filename-for-promoted-locals",
++        ]
++      }
+ 
+       if (is_apple) {
+         ldflags += [ "-Wcrl,object_path_lto" ]

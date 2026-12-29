@@ -1,0 +1,23 @@
+# why: Everything written in Rust ran without the TV's FPU and with the larger ARM instructions: Rust's armv7 gnueabi
+# target stands for soft-float, while the C++ code gets -mfloat-abi=softfp -mfpu=neon -mthumb. MP3 and Ogg decoding,
+# JPEG XL and the ConvolverNode and HRTF panner of Web Audio calculate every number in software, about ten
+# times slower than with the FPU.
+# Rust code gets the same three settings as C++ now. The calling convention stays (floats in integer registers), so
+# C++ and Rust still fit together.
+diff --git a/src/build/config/compiler/BUILD.gn b/src/build/config/compiler/BUILD.gn
+--- a/src/build/config/compiler/BUILD.gn
++++ b/src/build/config/compiler/BUILD.gn
+@@ -1037,6 +1037,13 @@ config("compiler") {
+   if (rust_abi_target != "") {
+     rustflags += [ "--target=$rust_abi_target" ]
+   }
++  if (current_cpu == "arm" && arm_float_abi == "softfp") {
++    # chromium-native (patch 0128): Rust's gnueabi target calculates in software
++    # and uses the larger ARM instructions. This is what -mfloat-abi=softfp
++    # -mfpu=neon -mthumb give the C++ code: the FPU for the work, the same
++    # calling convention.
++    rustflags += [ "-Ctarget-feature=-soft-float,+neon,+thumb-mode" ]
++  }
+   if (!use_thin_lto || !toolchain_supports_rust_thin_lto) {
+     # Don't include bitcode if it won't be used.
+     rustflags += [ "-Cembed-bitcode=no" ]

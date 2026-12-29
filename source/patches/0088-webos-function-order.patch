@@ -1,0 +1,27 @@
+# why: a page touches about 25-50 MB of Chrome's 130 MB of code, but in functions spread over all of it, so 45-60 MB is
+# mapped in every process. The linker now puts the functions a TV browser uses first, in one block, most shared first
+# (orderfile/webos-arm.order.zst: recorded on New Tab, settings, local pages, video, Wikipedia, MDN, GitHub, YouTube and
+# BBC with tools/orderfile, plus what the Android arm32 PGO profile marks as used). Names that no longer exist are
+# skipped, so an old list only helps less.
+diff --git a/src/chrome/BUILD.gn b/src/chrome/BUILD.gn
+--- a/src/chrome/BUILD.gn
++++ b/src/chrome/BUILD.gn
+@@ -376,6 +376,18 @@ if (!is_android && !is_mac) {
+                      rebase_path(version_script, root_build_dir) ]
+       }
+ 
++      # chromium-native (patch 0088): the functions a TV browser really uses
++      # first, in one block, instead of spread over 130 MB of code. The list is
++      # orderfile/webos-arm.order.zst (container/build.sh unpacks it).
++      if (is_webos && target_cpu == "arm") {
++        inputs += [ "//chrome/build/webos-arm.order" ]
++        ldflags += [
++          "-Wl,--symbol-ordering-file=" +
++              rebase_path("//chrome/build/webos-arm.order", root_build_dir),
++          "-Wl,--no-warn-symbol-ordering",
++        ]
++      }
++
+       if (is_chromeos) {
+         public_deps += [ "//ui/lottie" ]
+         deps += [

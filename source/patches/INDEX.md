@@ -52,6 +52,7 @@ or are no longer needed.
 | `0083-webos-sync-tvtools-load.patch` | On Chromium 159, UnpackedInstaller::LoadFromCommandLine runs PreloadCheckGroup asynchronously before calling InstallExtension(), so StartupBrowserCreator opens chrome://new-tab-page/ (spawning a persistent --ntp-process renderer, ~33 MiB Private_Dirty / ~74 MiB PSS) before TV Tools registers its New Tab override. |
 | `0084-webos-fullscreen-dip-bounds.patch` | On Chromium 159, WaylandWindowWebos::SetContentsBounds() passed DIP sizes (GetContentsSize() and display::Screen::GetPrimaryDisplay().bounds()) to SetBoundsInPixels(), which divides by device_scale_factor again. |
 | `0086-webos-fullscreen-only-when-requested.patch` | Chromium 159 started without tabs, address bar and menu. |
+| `0088-webos-function-order.patch` | A page touches about 25-50 MB of Chrome's 130 MB of code, but in functions spread over all of it, so 45-60 MB is mapped in every process. |
 | `0089-webos-drop-relocation-pages.patch` | Chrome is position independent, so the dynamic linker reads 9 MB of relocations from the file at every process start. |
 | `0091-webos-early-zygote.patch` | The zygote is normally this program executed a second time, so the dynamic linker writes the same 6 MB of relocated tables twice, once for the browser and once for the zygote and its renderers, and does that work twice at every start. |
 | `0092-webos-compress-foreground-strings.patch` | Chromium keeps the source text of scripts compressed when it is not used, but only in background tabs and only after a minute. |
@@ -62,5 +63,9 @@ or are no longer needed.
 | `0101-webos-long-page-title.patch` | A Wayland message holds at most 4096 bytes, and the title goes to the TV in one. |
 | `0102-webos-desktop-user-agent.patch` | Neva's Chromium says "Web0S; Linux" in the user agent. |
 | `0103-webos-wasm-memory-limit.patch` | Some pages ask for very large WebAssembly memories, such as 512 MB for a key derivation at sign-in. |
+| `0107-webos-script-text-changes-once.patch` | Neva reports the field's text to the TV's keyboard on every change of the caret outside of key presses. |
 | `0108-webos-live-video-decoder.patch` | Live video (WebRTC: Xbox Cloud Gaming, calls) was decoded in software, on one CPU core: media streams don't go through media::Renderer, where patch 0023 hands ordinary video to the TV's decoder (issue #57). |
+| `0128-rust-arm-fpu-and-thumb.patch` | Everything written in Rust ran without the TV's FPU and with the larger ARM instructions. |
+| `0129-webos-site-user-agent.patch` | TV Tools set the user agent of websites with a declarativeNetRequest rule. |
+| `0130-webos-link-time-optimisation.patch` | The program was linked without optimisation across source files, because Linux's settings for it made it 13 MB bigger. |
 | `0131-webos-close-background-pages-first.patch` | When the TV runs out of memory, run.sh's memory guard closed the largest page, which is often the one in front. |
