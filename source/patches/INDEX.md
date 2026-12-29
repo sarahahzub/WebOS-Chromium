@@ -67,6 +67,12 @@ or are no longer needed.
 | `0103-webos-wasm-memory-limit.patch` | Some pages ask for very large WebAssembly memories, such as 512 MB for a key derivation at sign-in. |
 | `0107-webos-script-text-changes-once.patch` | Neva reports the field's text to the TV's keyboard on every change of the caret outside of key presses. |
 | `0108-webos-live-video-decoder.patch` | Live video (WebRTC: Xbox Cloud Gaming, calls) was decoded in software, on one CPU core: media streams don't go through media::Renderer, where patch 0023 hands ordinary video to the TV's decoder (issue #57). |
+| `0111-webos-popups-as-tabs.patch` | Sign-in windows (Google, Facebook and others) closed the browser, as it seemed (issue #58): the pop-up was a second window over the whole screen, and when it closed after "Continue", LG's compositor went to the Home screen instead of back to the page. |
+| `0112-webos-right-click-with-the-remote.patch` | The remote had no right click, so links, pictures and tabs had no context menu without a USB mouse (issue #58). |
+| `0114-webos-file-dialog.patch` | WebOS has no file dialog for apps. |
+| `0115-webos-remote-keys-with-keyboard.patch` | Once LG's keyboard has been open in a text field, the TV sends the remote's keys through its keyboard service, as keysyms, until another element is selected. |
+| `0116-webos-arrow-keys-in-pages.patch` | The remote's arrows reach the links and controls of a page and find a way out of it. |
+| `0121-webos-delete-downloaded-files.patch` | "Delete from history" on the downloads page only takes the entry off the list; the file stays. |
 | `0128-rust-arm-fpu-and-thumb.patch` | Everything written in Rust ran without the TV's FPU and with the larger ARM instructions. |
 | `0129-webos-site-user-agent.patch` | TV Tools set the user agent of websites with a declarativeNetRequest rule. |
 | `0130-webos-link-time-optimisation.patch` | The program was linked without optimisation across source files, because Linux's settings for it made it 13 MB bigger. |

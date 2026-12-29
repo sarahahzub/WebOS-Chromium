@@ -1,0 +1,135 @@
+# why: The remote had no right click, so links, pictures and tabs had no context menu without a USB mouse (issue #58).
+# The red button now does what a mouse's right button does, at the pointer. While the arrows are used, it opens the menu
+# of the selected element, like a keyboard's menu key.
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_event_source.cc b/src/ui/ozone/platform/wayland/host/wayland_event_source.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_event_source.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_event_source.cc
+@@ -241,6 +241,27 @@ void WaylandEventSource::OnKeyboardModifiersChanged(int modifiers) {
+   keyboard_modifiers_ = modifiers;
+ }
+ 
++#if defined(OS_WEBOS)
++// chromium-native (patch 0112)
++bool WaylandEventSource::OnTvRightClick(bool press, base::TimeTicks timestamp) {
++  if (!tv_pointer_in_use_ ||
++      !window_manager_->GetCurrentPointerFocusedWindow()) {
++    return false;
++  }
++  if (press) {
++    for (EventType type :
++         {EventType::kMousePressed, EventType::kMouseReleased}) {
++      OnPointerButtonEvent(type, EF_RIGHT_MOUSE_BUTTON, timestamp,
++                           /*window=*/nullptr,
++                           wl::EventDispatchPolicy::kImmediate,
++                           /*allow_release_of_unpressed_button=*/false,
++                           /*is_synthesized=*/false);
++    }
++  }
++  return true;
++}
++#endif  // defined(OS_WEBOS)
++
+ uint32_t WaylandEventSource::OnKeyboardKeyEvent(
+     EventType type,
+     DomCode dom_code,
+@@ -252,6 +273,14 @@ uint32_t WaylandEventSource::OnKeyboardKeyEvent(
+   CHECK(type == EventType::kKeyPressed || type == EventType::kKeyReleased,
+         base::NotFatalUntil::M163);
+ 
++#if defined(OS_WEBOS)
++  if (dom_code == DomCode::ARROW_UP || dom_code == DomCode::ARROW_DOWN ||
++      dom_code == DomCode::ARROW_LEFT || dom_code == DomCode::ARROW_RIGHT ||
++      dom_code == DomCode::ENTER) {
++    tv_pointer_in_use_ = false;  // chromium-native (patch 0112)
++  }
++#endif  // defined(OS_WEBOS)
++
+   DomKey dom_key;
+   KeyboardCode key_code;
+   auto* layout_engine = KeyboardLayoutEngineManager::GetKeyboardLayoutEngine();
+@@ -455,6 +484,11 @@ void WaylandEventSource::OnPointerMotionEvent(
+     wl::EventDispatchPolicy dispatch_policy,
+     bool is_synthesized) {
+   pointer_location_ = location;
++#if defined(OS_WEBOS)
++  if (!is_synthesized) {
++    tv_pointer_in_use_ = true;  // chromium-native (patch 0112)
++  }
++#endif  // defined(OS_WEBOS)
+ 
+   // Non-synthesized motion events deliberately exclude `tablet_tool_buttons_`.
+   // Some compositors warp the seat cursor to follow a tablet tool, emitting a
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_event_source.h b/src/ui/ozone/platform/wayland/host/wayland_event_source.h
+--- a/src/ui/ozone/platform/wayland/host/wayland_event_source.h
++++ b/src/ui/ozone/platform/wayland/host/wayland_event_source.h
+@@ -95,6 +95,9 @@ class WaylandEventSource : public PlatformEventSource,
+   void ResetStateForTesting() override;
+ 
+   // WaylandKeyboard::Delegate
++#if defined(OS_WEBOS)
++  bool OnTvRightClick(bool press, base::TimeTicks timestamp) override;
++#endif  // defined(OS_WEBOS)
+   void OnKeyboardFocusChanged(WaylandWindow* window, bool focused) override;
+   void OnKeyboardModifiersChanged(int modifiers) override;
+   uint32_t OnKeyboardKeyEvent(EventType type,
+@@ -268,6 +271,11 @@ class WaylandEventSource : public PlatformEventSource,
+ 
+   // Bitmask of EventFlags used to keep track of the the pointer state.
+   int pointer_flags_ = 0;
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0112): the pointer was used after the last arrow or
++  // OK key.
++  bool tv_pointer_in_use_ = false;
++#endif  // defined(OS_WEBOS)
+ 
+   // Bitmask of EventFlags used to keep track of the last changed button.
+   int last_pointer_button_pressed_ = 0;
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_keyboard.cc b/src/ui/ozone/platform/wayland/host/wayland_keyboard.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_keyboard.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_keyboard.cc
+@@ -416,6 +416,13 @@ void WaylandKeyboard::FlushInput(base::OnceClosure closure) {
+   connection_->Flush();
+ }
+ 
++#if defined(OS_WEBOS)
++bool WaylandKeyboard::Delegate::OnTvRightClick(bool press,
++                                               base::TimeTicks timestamp) {
++  return false;
++}
++#endif  // defined(OS_WEBOS)
++
+ void WaylandKeyboard::DispatchKey(unsigned int key,
+                                   unsigned int scan_code,
+                                   bool down,
+@@ -489,6 +496,16 @@ void WaylandKeyboard::DispatchKey(unsigned int key,
+   if (key == KEY_PREVIOUS) {
+     dom_code = ui::DomCode::ESCAPE;
+   }
++  // chromium-native (patch 0112): the red button (KEY_RED) opens the
++  // context menu, for which the remote has no key: a right click at the
++  // pointer, or the keyboard's menu key when the arrows are used.
++  if (key == KEY_RED) {
++    if (delegate_->OnTvRightClick(down && !repeat, timestamp)) {
++      return;
++    }
++    dom_code = ui::DomCode::CONTEXT_MENU;
++  }
++#endif  // defined(OS_WEBOS)
+   if (dom_code == ui::DomCode::NONE)
+     return;
+ 
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_keyboard.h b/src/ui/ozone/platform/wayland/host/wayland_keyboard.h
+--- a/src/ui/ozone/platform/wayland/host/wayland_keyboard.h
++++ b/src/ui/ozone/platform/wayland/host/wayland_keyboard.h
+@@ -173,6 +173,11 @@ class WaylandKeyboard::Delegate {
+   virtual void OnSynthesizedKeyPressEvent(WaylandWindow* window,
+                                           DomCode dom_code,
+                                           base::TimeTicks timestamp) = 0;
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0112): the remote's red button. True if the pointer
++  // is in use: `press` then makes a right click where it is.
++  virtual bool OnTvRightClick(bool press, base::TimeTicks timestamp);
++#endif  // defined(OS_WEBOS)
+ 
+  protected:
+   // Prevent deletion through a WaylandKeyboard::Delegate pointer.

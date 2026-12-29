@@ -1,0 +1,129 @@
+# why: "Delete from history" on the downloads page only takes the entry off the list; the file stays. A TV has no file manager,
+# so downloads filled its storage for good. The menu of a finished download has "Delete file" now.
+diff --git a/src/chrome/browser/resources/downloads/item.html.ts b/src/chrome/browser/resources/downloads/item.html.ts
+--- a/src/chrome/browser/resources/downloads/item.html.ts
++++ b/src/chrome/browser/resources/downloads/item.html.ts
+@@ -127,6 +127,10 @@ export function getHtml(this: DownloadsItemElement) {
+             ?hidden="${!this.computeShowRemove_()}" id="remove">
+           $i18n{controlDeleteFromHistory}
+         </button>
++        <button class="dropdown-item" @click="${this.onDeleteFileClick_}"
++            ?hidden="${!this.computeShowDeleteFile_()}" id="delete-file">
++          $i18n{controlDeleteFile}
++        </button>
+         <button class="dropdown-item" @click="${this.onDiscardDangerousClick_}"
+             ?hidden="${!this.computeShowControlsForDangerous_()}"
+             id="discard-dangerous">
+diff --git a/src/chrome/browser/resources/downloads/item.ts b/src/chrome/browser/resources/downloads/item.ts
+--- a/src/chrome/browser/resources/downloads/item.ts
++++ b/src/chrome/browser/resources/downloads/item.ts
+@@ -841,6 +841,10 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
+     return !hideRemove;
+   }
+ 
++  protected computeShowDeleteFile_(): boolean {
++    return this.completelyOnDisk_ && !this.isDangerous_;
++  }
++
+   protected computeRemoveStyle_(): string {
+     return this.computeShowRemove_() ? '' : 'visibility: hidden';
+   }
+@@ -960,6 +964,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
+         this.showDeepScan_ ||    // deep-scan and bypass-deep-scan
+         this.showCancel_ ||      // cancel
+         this.showOpenAnyway_ ||  // open-anyway
++        this.computeShowDeleteFile_() ||  // delete-file
+         this.isReviewable_;      // review-dangerous
+   }
+ 
+@@ -1266,6 +1271,11 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
+     this.getMoreActionsMenu().close();
+   }
+ 
++  protected onDeleteFileClick_() {
++    this.getMoreActionsMenu().close();
++    this.browserProxy_.handler.deleteFile(this.dataId_());
++  }
++
+   protected onRetryClick_() {
+     this.browserProxy_.handler.retryDownload(this.dataId_());
+     this.getMoreActionsMenu().close();
+diff --git a/src/chrome/browser/ui/webui/downloads/downloads.mojom b/src/chrome/browser/ui/webui/downloads/downloads.mojom
+--- a/src/chrome/browser/ui/webui/downloads/downloads.mojom
++++ b/src/chrome/browser/ui/webui/downloads/downloads.mojom
+@@ -153,6 +153,11 @@ interface PageHandler {
+   Pause(string id);
+   Resume(string id);
+   Remove(string id);
++
++  // chromium-native (webOS, patch 0121): deletes the downloaded file and, once
++  // it is gone, its entry in the list.
++  DeleteFile(string id);
++
+   Undo();
+   Cancel(string id);
+   ClearAll();
+diff --git a/src/chrome/browser/ui/webui/downloads/downloads_dom_handler.cc b/src/chrome/browser/ui/webui/downloads/downloads_dom_handler.cc
+--- a/src/chrome/browser/ui/webui/downloads/downloads_dom_handler.cc
++++ b/src/chrome/browser/ui/webui/downloads/downloads_dom_handler.cc
+@@ -496,6 +496,26 @@ void DownloadsDOMHandler::Remove(const std::string& id) {
+   RemoveDownloadInArgs(id);
+ }
+ 
++// chromium-native (webOS, patch 0121): a TV has no file manager, so files could
++// not be deleted at all.
++void DownloadsDOMHandler::DeleteFile(const std::string& id) {
++  download::DownloadItem* file = GetDownloadByStringId(id);
++  if (!file) {
++    return;
++  }
++  file->DeleteFile(base::BindOnce(&DownloadsDOMHandler::OnFileDeleted,
++                                  weak_ptr_factory_.GetWeakPtr(),
++                                  file->GetId()));
++}
++
++void DownloadsDOMHandler::OnFileDeleted(uint32_t id, bool deleted) {
++  // A file that is still there keeps its entry.
++  download::DownloadItem* file = GetDownloadById(id);
++  if (file && deleted && IsDeletingHistoryAllowed()) {
++    file->Remove();
++  }
++}
++
+ void DownloadsDOMHandler::Undo() {
+   // TODO(dbeam): handle more than removed downloads someday?
+   if (removals_.empty()) {
+diff --git a/src/chrome/browser/ui/webui/downloads/downloads_dom_handler.h b/src/chrome/browser/ui/webui/downloads/downloads_dom_handler.h
+--- a/src/chrome/browser/ui/webui/downloads/downloads_dom_handler.h
++++ b/src/chrome/browser/ui/webui/downloads/downloads_dom_handler.h
+@@ -81,6 +81,7 @@ class DownloadsDOMHandler : public content::WebContentsObserver,
+   void Pause(const std::string& id) override;
+   void Resume(const std::string& id) override;
+   void Remove(const std::string& id) override;
++  void DeleteFile(const std::string& id) override;
+   void Undo() override;
+   void Cancel(const std::string& id) override;
+   void ClearAll() override;
+@@ -143,6 +144,10 @@ class DownloadsDOMHandler : public content::WebContentsObserver,
+   // Removes the download specified by an ID from JavaScript in |args|.
+   void RemoveDownloadInArgs(const std::string& id);
+ 
++  // Called when the file of the download with |id| was deleted, or could not
++  // be.
++  void OnFileDeleted(uint32_t id, bool deleted);
++
+   // Checks whether a download's file was removed from its original location.
+   void CheckForRemovedFiles();
+ 
+diff --git a/src/chrome/browser/ui/webui/downloads/downloads_ui.cc b/src/chrome/browser/ui/webui/downloads/downloads_ui.cc
+--- a/src/chrome/browser/ui/webui/downloads/downloads_ui.cc
++++ b/src/chrome/browser/ui/webui/downloads/downloads_ui.cc
+@@ -140,6 +140,8 @@ content::WebUIDataSource* CreateAndAddDownloadsUIHTMLSource(Profile* profile) {
+       {"controlKeepUnverified", IDS_DOWNLOAD_KEEP_UNVERIFIED_FILE},
+       {"controlKeepInsecure", IDS_DOWNLOAD_KEEP_INSECURE_FILE},
+       {"controlDeleteFromHistory", IDS_DOWNLOAD_DELETE_FROM_HISTORY},
++      {"controlDeleteFile",
++       IDS_DOWNLOAD_BUBBLE_SUBPAGE_SUMMARY_ASYNC_SCANNING_DISCARD},
+       {"controlCopyDownloadLink", IDS_DOWNLOAD_COPY_DOWNLOAD_LINK},
+ 
+       // Accessible labels for file icons.

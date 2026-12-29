@@ -1,0 +1,29 @@
+# why: Once LG's keyboard has been open in a text field, the TV sends the remote's keys through its keyboard service, as
+# keysyms, until another element is selected. There Back came as the "browser back" key instead of Escape, and the red
+# button not at all. In a dialog or an extension's popup, Back then did nothing, and the page behind it could lose the
+# remote's keys. Both keys now mean the same as in WaylandKeyboard::DispatchKey (patches 0017 and 0112).
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_input_method_context.cc b/src/ui/ozone/platform/wayland/host/wayland_input_method_context.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_input_method_context.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_input_method_context.cc
+@@ -848,6 +848,21 @@ void WaylandInputMethodContext::OnKeysym(uint32_t keysym,
+ 
+   DomCode dom_code = static_cast<XkbKeyboardLayoutEngine*>(layout_engine)
+                          ->GetDomCodeByKeysym(keysym, modifiers);
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0115): the remote's keys while LG's keyboard serves
++  // a text field.
++  constexpr uint32_t kKeysymBack = 0x1008ff26;  // XF86Back
++  constexpr uint32_t kKeysymRed = 0x01200011;   // LG's own
++  if (keysym == kKeysymBack) {
++    dom_code = DomCode::ESCAPE;
++  } else if (keysym == kKeysymRed) {
++    if (key_delegate_->OnTvRightClick(state == WL_KEYBOARD_KEY_STATE_PRESSED,
++                                      wl::EventMillisecondsToTimeTicks(time))) {
++      return;
++    }
++    dom_code = DomCode::CONTEXT_MENU;
++  }
++#endif  // defined(OS_WEBOS)
+   if (dom_code == DomCode::NONE) {
+     return;
+   }

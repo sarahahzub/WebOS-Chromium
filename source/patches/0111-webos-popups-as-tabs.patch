@@ -1,0 +1,243 @@
+# why: Sign-in windows (Google, Facebook and others) closed the browser, as it seemed (issue #58): the pop-up was a second
+# window over the whole screen, and when it closed after "Continue", LG's compositor went to the Home screen instead of
+# back to the page. Pop-ups and links in a new window now open as a tab next to their page, which still gets the
+# sign-in's answer. Back on the first page of such a tab closes it and returns to the page, instead of asking to exit.
+# When a real second window closes (incognito, an extension's window), the other window takes the screen first, and the
+# closed window's empty surface stays until the browser ends: webOS 6 minimizes the window on the screen when it goes.
+diff --git a/src/chrome/browser/ui/navigator/browser_navigator.cc b/src/chrome/browser/ui/navigator/browser_navigator.cc
+--- a/src/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/src/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -793,6 +793,21 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+     return nullptr;
+   }
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0111): a TV shows one window and offers no way to
++  // switch between two. What a page or a link opens in a window of its own (a
++  // sign-in pop-up) becomes a tab next to the page. The page still reaches it
++  // and learns when it closes, and closing it leads back to the page.
++  if (params->browser &&
++      params->browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL &&
++      params->app_id.empty() && !additional_params.tab_modal_popup &&
++      (params->disposition == WindowOpenDisposition::kNewPopup ||
++       params->disposition == WindowOpenDisposition::kNewWindow)) {
++    params->disposition = WindowOpenDisposition::kNewForegroundTab;
++    params->window_action = NavigateParams::WindowAction::kNoAction;
++  }
++#endif  // defined(OS_WEBOS)
++
+   // Picture-in-picture browser windows must have a source contents in order for
+   // the window to function correctly. If we have no source contents to work
+   // with (e.g. if an extension popup attempts to open a PiP window), we should
+diff --git a/src/chrome/browser/ui/views/frame/browser_view.cc b/src/chrome/browser/ui/views/frame/browser_view.cc
+--- a/src/chrome/browser/ui/views/frame/browser_view.cc
++++ b/src/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1361,6 +1361,25 @@ void TvRemoteBack(BrowserView* view) {
+     chrome::GoBack(browser, ui::mojom::WindowOpenDisposition::kCurrentTab);
+     return;
+   }
++  // chromium-native (patch 0111): the first page of a tab that another page
++  // opened (a sign-in pop-up, a link in a new tab): Back closes the tab and
++  // shows that page again. In a window of its own (an extension's pop-up) it
++  // closes the window.
++  if (browser->GetType() != BrowserWindowInterface::Type::TYPE_NORMAL) {
++    exit_armed = base::TimeTicks();
++    chrome::CloseWindow(browser);
++    return;
++  }
++  TabStripModel* const tab_strip = browser->GetTabStripModel();
++  content::WebContents* const page = tab_strip->GetActiveWebContents();
++  if (tab_strip->count() > 1 && page &&
++      (page->HasOpener() ||
++       (page->GetLastCommittedURL().SchemeIsHTTPOrHTTPS() &&
++        tab_strip->GetOpenerOfTabAt(tab_strip->active_index())))) {
++    exit_armed = base::TimeTicks();
++    chrome::CloseTab(browser);
++    return;
++  }
+   const base::TimeTicks now = base::TimeTicks::Now();
+   if (!exit_armed.is_null() && now - exit_armed < base::Seconds(3)) {
+     exit_armed = base::TimeTicks();
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc
+--- a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc
++++ b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc
+@@ -27,7 +27,9 @@
+ #include "ui/ozone/platform/wayland/host/surface_group_compositor_wrapper.h"
+ #include "ui/ozone/platform/wayland/host/surface_group_wrapper.h"
+ #include "ui/ozone/platform/wayland/host/wayland_connection.h"
++#include "ui/ozone/platform/wayland/host/wayland_extensions.h"
+ #include "ui/ozone/platform/wayland/host/wayland_input_method_context.h"
++#include "ui/ozone/platform/wayland/host/wayland_window_manager.h"
+ 
+ namespace ui {
+ 
+@@ -38,10 +40,42 @@ WaylandWindowWebos::WaylandWindowWebos(PlatformWindowDelegate* delegate,
+       webos_extensions_(webos_extensions) {}
+ 
+ WaylandWindowWebos::~WaylandWindowWebos() {
++  ShowOtherWindow();
+   // Prevent possible VKB outliving the window
+   HideInputPanel();
+ };
+ 
++void WaylandWindowWebos::Hide() {
++  ShowOtherWindow();
++  WaylandToplevelWindow::Hide();
++}
++
++// chromium-native (patch 0111): when the window in front goes away, LG's
++// compositor shows the Home screen, also if the browser has another window. The
++// newest other window asks for the screen before this one is gone.
++void WaylandWindowWebos::ShowOtherWindow() {
++  if (!connection()->extensions()->HasShellObject() ||
++      type() != PlatformWindowType::kWindow || !xdg_toplevel() ||
++      applied_state().window_state == PlatformWindowState::kMinimized) {
++    return;
++  }
++  WaylandWindowWebos* other = nullptr;
++  for (WaylandWindow* window :
++       connection()->window_manager()->GetAllWindows()) {
++    if (window != this && window->type() == PlatformWindowType::kWindow) {
++      auto* candidate = static_cast<WaylandWindowWebos*>(window);
++      if (candidate->xdg_toplevel()) {
++        other = candidate;
++      }
++    }
++  }
++  if (other) {
++    static_cast<WebosShellSurfaceWrapper*>(other->xdg_toplevel())
++        ->RequestScreen();
++    connection()->Flush();
++  }
++}
++
+ WaylandInputMethodContext* WaylandWindowWebos::GetInputMethodContext() {
+   return static_cast<WaylandInputMethodContext*>(
+       delegate()->GetInputMethodContext());
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h
+--- a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h
++++ b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h
+@@ -79,7 +79,12 @@ class WaylandWindowWebos : public WaylandToplevelWindow {
+   void SetContentsBounds();
+   void HandleWindowClose(SurfaceGroupWrapper* surface_group) override;
+ 
++  // chromium-native (patch 0111)
++  void Hide() override;
++
+  private:
++  void ShowOtherWindow();
++
+   WaylandExtensionsWebos* webos_extensions_;
+ 
+   // Wrapper around surface group object.
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.cc b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.cc
+--- a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.cc
++++ b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.cc
+@@ -161,6 +161,13 @@ void WebosShellSurfaceWrapper::SetInputRegion(
+   wl_surface_commit(wayland_window_->root_surface()->surface());
+ }
+ 
++void WebosShellSurfaceWrapper::RequestScreen() {
++  if (webos_shell_surface_) {
++    wl_webos_shell_surface_set_state(webos_shell_surface_.get(),
++                                     WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
++  }
++}
++
+ void WebosShellSurfaceWrapper::SetGroupKeyMask(KeyMask key_mask) {
+   std::uint32_t curr_key_masks = static_cast<std::uint32_t>(key_mask);
+ 
+diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h
+--- a/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h
++++ b/src/ui/ozone/platform/wayland/extensions/webos/host/webos_shell_surface_wrapper.h
+@@ -57,6 +57,9 @@ class WebosShellSurfaceWrapper : public WaylandShellSurfaceWrapper {
+   void SetAppId(const std::string& app_id) override;
+ 
+   void SetInputRegion(const std::vector<gfx::Rect>& region);
++  // chromium-native (patch 0111): bring this window back in front of another
++  // window of the browser.
++  void RequestScreen();
+   void SetGroupKeyMask(KeyMask key_mask);
+   void SetKeyMask(KeyMask key_mask, bool set);
+   void SetWindowProperty(const std::string& name,
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_window.cc b/src/ui/ozone/platform/wayland/host/wayland_window.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_window.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_window.cc
+@@ -130,6 +130,12 @@ WaylandWindow::~WaylandWindow() {
+   }
+   if (root_surface_) {
+     connection_->window_manager()->RemoveWindow(GetWidget());
++#if BUILDFLAG(IS_WEBOS)
++    // chromium-native (patch 0111)
++    if (type_ == PlatformWindowType::kWindow) {
++      connection_->window_manager()->KeepClosedSurface(TakeWaylandSurface());
++    }
++#endif  // BUILDFLAG(IS_WEBOS)
+   }
+ 
+   // This might have already been hidden and another window has been shown.
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_window_manager.cc b/src/ui/ozone/platform/wayland/host/wayland_window_manager.cc
+--- a/src/ui/ozone/platform/wayland/host/wayland_window_manager.cc
++++ b/src/ui/ozone/platform/wayland/host/wayland_window_manager.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "ui/ozone/platform/wayland/host/wayland_window_manager.h"
+ 
++#include <wayland-client-protocol.h>
++
+ #include <algorithm>
+ 
+ #include "base/check.h"
+@@ -313,6 +315,18 @@ void WaylandWindowManager::RecycleSubsurface(
+   subsurface_recycle_cache_ = std::move(subsurface);
+ }
+ 
++void WaylandWindowManager::KeepClosedSurface(
++    std::unique_ptr<WaylandSurface> surface) {
++  for (const WaylandWindow* window : GetAllWindows()) {
++    if (window->type() == PlatformWindowType::kWindow) {
++      wl_surface_attach(surface->surface(), nullptr, 0, 0);
++      surface->Commit(/*flush=*/true);
++      closed_surfaces_.push_back(std::move(surface));
++      return;
++    }
++  }
++}
++
+ gfx::AcceleratedWidget WaylandWindowManager::AllocateAcceleratedWidget() {
+   return ++last_accelerated_widget_;
+ }
+diff --git a/src/ui/ozone/platform/wayland/host/wayland_window_manager.h b/src/ui/ozone/platform/wayland/host/wayland_window_manager.h
+--- a/src/ui/ozone/platform/wayland/host/wayland_window_manager.h
++++ b/src/ui/ozone/platform/wayland/host/wayland_window_manager.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ #include <ostream>
++#include <vector>
+ 
+ #include "base/containers/flat_map.h"
+ #include "base/memory/raw_ptr.h"
+@@ -132,6 +133,13 @@ class WaylandWindowManager {
+ 
+   void RecycleSubsurface(std::unique_ptr<WaylandSubsurface> subsurface);
+ 
++  // chromium-native (patch 0111): keeps the surface of a closed browser window,
++  // without a picture, while another browser window is open. When such a
++  // surface is destroyed, webOS 6's compositor minimizes the window that is on
++  // the screen then, and ignores its requests to come back: the TV stayed
++  // black.
++  void KeepClosedSurface(std::unique_ptr<WaylandSurface> surface);
++
+   // Creates a new unique gfx::AcceleratedWidget.
+   gfx::AcceleratedWidget AllocateAcceleratedWidget();
+ 
+@@ -166,6 +174,8 @@ class WaylandWindowManager {
+   // well. See crbug.com/1324548.
+   std::unique_ptr<WaylandSubsurface> subsurface_recycle_cache_;
+ 
++  std::vector<std::unique_ptr<WaylandSurface>> closed_surfaces_;
++
+   raw_ptr<WaylandWindow> located_events_grabber_ = nullptr;
+ 
+   // Stores strictly monotonically increasing counter for allocating unique

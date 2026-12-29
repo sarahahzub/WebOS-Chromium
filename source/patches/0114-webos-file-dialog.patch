@@ -1,0 +1,1533 @@
+# why: webOS has no file dialog for apps. Chrome for Linux asks the xdg desktop portal over D-Bus for one and cancels
+# without a word when it isn't there, so file uploads (<input type=file>), the file and folder pickers of websites,
+# "Change" for the download location, "Save link as" and "Save page as" did nothing (#44, #58).
+# - The browser draws the file dialog itself, for every use of ui::SelectFileDialog: one or several files, a folder,
+#   or the place and name of a new file, with the file types the page accepts. It shows the download folder, the TV's
+#   own storage and USB drives, as far as the TV lets apps open them (from webOS 7 on, apps don't see USB drives).
+# - Remote: Up and Down select, OK opens a folder, chooses a file or ticks it if the page takes several, Left goes one
+#   folder up, Right goes to the buttons, Back cancels. Pointer: a click opens a folder or selects a file, a second
+#   click on the file chooses it.
+# - Saving starts in the download folder with a free name filled in and Save selected, so OK saves there. Resuming after
+#   "Disk full" continues, and a download whose folder isn't writable goes to Chrome's fallback (the home folder).
+# - OK on a drop-down list in one of Chrome's own dialogs opens the list, not LG's keyboard (the list takes typed letters
+#   and so counts as a text field) or the dialog's default button.
+diff --git a/src/chrome/browser/ui/views/BUILD.gn b/src/chrome/browser/ui/views/BUILD.gn
+--- a/src/chrome/browser/ui/views/BUILD.gn
++++ b/src/chrome/browser/ui/views/BUILD.gn
+@@ -7,6 +7,7 @@ import("//build/config/ozone.gni")
+ import("//build/config/ui.gni")
+ import("//crypto/features.gni")
+ import("//extensions/buildflags/buildflags.gni")
++import("//neva/neva.gni")
+ import("//printing/buildflags/buildflags.gni")
+ import("//ui/views/features.gni")
+ 
+@@ -1353,6 +1354,42 @@ source_set("chrome_browser_main_extra_parts_views") {
+     if (use_dbus) {
+       deps += [ "//ui/linux:portal_settings" ]
+     }
++    if (is_webos) {
++      deps += [ ":webos_file_dialog" ]
++    }
++  }
++}
++
++# chromium-native (patch 0114)
++if (is_webos) {
++  source_set("webos_file_dialog") {
++    public = [ "webos_file_dialog.h" ]
++    sources = [ "webos_file_dialog.cc" ]
++    deps = [
++      "//base",
++      "//base:i18n",
++      "//chrome/app:generated_resources",
++      "//chrome/browser/profiles:profile",
++      "//chrome/browser/ui/browser_window",
++      "//chrome/common",
++      "//chrome/common:constants",
++      "//components/prefs",
++      "//components/strings:components_strings",
++      "//components/vector_icons",
++      "//ui/accessibility:ax_enums_mojo",
++      "//ui/aura",
++      "//ui/base",
++      "//ui/base:types",
++      "//ui/base/metadata",
++      "//ui/base/mojom:ui_base_types",
++      "//ui/color:color_headers",
++      "//ui/events",
++      "//ui/gfx",
++      "//ui/gfx/geometry",
++      "//ui/shell_dialogs",
++      "//ui/strings",
++      "//ui/views",
++    ]
+   }
+ }
+ 
+diff --git a/src/chrome/browser/ui/views/chrome_browser_main_extra_parts_views_linux.cc b/src/chrome/browser/ui/views/chrome_browser_main_extra_parts_views_linux.cc
+--- a/src/chrome/browser/ui/views/chrome_browser_main_extra_parts_views_linux.cc
++++ b/src/chrome/browser/ui/views/chrome_browser_main_extra_parts_views_linux.cc
+@@ -10,6 +10,9 @@
+ #include "chrome/browser/themes/theme_service_aura_linux.h"
+ #include "chrome/browser/ui/views/theme_profile_key.h"
+ #include "ui/base/buildflags.h"
++#if defined(OS_WEBOS)
++#include "chrome/browser/ui/views/webos_file_dialog.h"  // chromium-native (patch 0114)
++#endif
+ #include "ui/base/cursor/cursor_factory.h"
+ #include "ui/base/ime/input_method.h"
+ #include "ui/linux/linux_ui.h"
+@@ -55,6 +58,11 @@ ChromeBrowserMainExtraPartsViewsLinux::
+ void ChromeBrowserMainExtraPartsViewsLinux::ToolkitInitialized() {
+   ChromeBrowserMainExtraPartsViews::ToolkitInitialized();
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0114): webOS has no file dialog for apps.
++  InstallWebosFileDialog();
++#endif
++
+   if (auto* linux_ui = ui::GetDefaultLinuxUi()) {
+     linux_ui_getter_ = std::make_unique<LinuxUiGetterImpl>();
+     ui::LinuxUi::SetInstance(linux_ui);
+diff --git a/src/chrome/browser/ui/views/frame/BUILD.gn b/src/chrome/browser/ui/views/frame/BUILD.gn
+--- a/src/chrome/browser/ui/views/frame/BUILD.gn
++++ b/src/chrome/browser/ui/views/frame/BUILD.gn
+@@ -6,6 +6,7 @@ import("//build/config/features.gni")
+ import("//build/config/ozone.gni")
+ import("//build/config/ui.gni")
+ import("//extensions/buildflags/buildflags.gni")
++import("//neva/neva.gni")
+ 
+ assert(!is_android)
+ 
+@@ -1024,6 +1025,11 @@ source_set("browser_view") {
+       "//ui/native_theme",
+     ]
+   }
++
++  # chromium-native (patch 0114)
++  if (is_webos) {
++    deps += [ "//chrome/browser/ui/views:webos_file_dialog" ]
++  }
+ }
+ 
+ source_set("browser_view_layout_params") {
+diff --git a/src/chrome/browser/ui/views/frame/browser_view.cc b/src/chrome/browser/ui/views/frame/browser_view.cc
+--- a/src/chrome/browser/ui/views/frame/browser_view.cc
++++ b/src/chrome/browser/ui/views/frame/browser_view.cc
+@@ -428,6 +428,7 @@
+ #include "base/logging.h"
+ #include "base/no_destructor.h"
+ #include "base/task/bind_post_task.h"
++#include "chrome/browser/ui/views/webos_file_dialog.h"
+ #include "device/gamepad/gamepad_platform_data_fetcher_linux.h"
+ #include "ui/aura/window_tree_host_platform.h"
+ #include "ui/platform_window/platform_window.h"
+@@ -1250,6 +1251,12 @@ class TvDialogKeyHandler : public ui::EventHandler {
+     if (!fv || views::IsViewClass<views::WebView>(fv)) {
+       return;
+     }
++#if defined(OS_WEBOS)
++    // chromium-native (patch 0114): the file dialog's list has its own arrows.
++    if (WebosFileDialogKeepsArrows(fv)) {
++      return;
++    }
++#endif
+     if (key == ui::VKEY_LEFT || key == ui::VKEY_RIGHT) {
+       if (auto* tf = views::AsViewClass<views::Textfield>(fv)) {
+         const TvCaret caret(*tf);
+diff --git a/src/chrome/browser/ui/views/webos_file_dialog.cc b/src/chrome/browser/ui/views/webos_file_dialog.cc
+new file mode 100644
+--- /dev/null
++++ b/src/chrome/browser/ui/views/webos_file_dialog.cc
+@@ -0,0 +1,1328 @@
++// Copyright 2026 The WebOS Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/webos_file_dialog.h"
++
++#include <mntent.h>
++#include <stdio.h>
++#include <sys/stat.h>
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_enumerator.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/i18n/file_util_icu.h"
++#include "base/i18n/time_formatting.h"
++#include "base/location.h"
++#include "base/memory/ptr_util.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/path_service.h"
++#include "base/scoped_observation.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/task_traits.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/common/chrome_paths.h"
++#include "chrome/common/pref_names.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/prefs/pref_service.h"
++#include "components/strings/grit/components_strings.h"
++#include "components/vector_icons/vector_icons.h"
++#include "ui/accessibility/ax_enums.mojom.h"
++#include "ui/aura/window.h"
++#include "ui/base/base_window.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/simple_combobox_model.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/base/mojom/ui_base_types.mojom-shared.h"
++#include "ui/base/text/bytes_formatting.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/events/event.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/paint_vector_icon.h"
++#include "ui/gfx/text_elider.h"
++#include "ui/gfx/text_utils.h"
++#include "ui/gfx/vector_icon_types.h"
++#include "ui/shell_dialogs/select_file_dialog.h"
++#include "ui/shell_dialogs/select_file_dialog_factory.h"
++#include "ui/shell_dialogs/select_file_policy.h"
++#include "ui/shell_dialogs/selected_file_info.h"
++#include "ui/strings/grit/ui_strings.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/controls/button/md_text_button.h"
++#include "ui/views/controls/combobox/combobox.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/scroll_view.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++#include "ui/views/focus/focus_manager.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/layout/layout_provider.h"
++#include "ui/views/style/typography.h"
++#include "ui/views/style/typography_provider.h"
++#include "ui/views/view.h"
++#include "ui/views/view_utils.h"
++#include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_observer.h"
++#include "ui/views/window/dialog_delegate.h"
++
++namespace {
++
++// Where webOS mounts USB drives, one folder per partition: <disk>/<partition>.
++constexpr base::FilePath::CharType kUsbRoot[] = FILE_PATH_LITERAL("/tmp/usb");
++// The TV's own storage for photos, music and videos.
++constexpr base::FilePath::CharType kTvStorage[] =
++    FILE_PATH_LITERAL("/media/internal");
++
++// Sizes in DIP. Rows are large enough for the Magic Remote's pointer.
++constexpr int kRowHeight = 40;
++constexpr int kRowPadding = 12;
++constexpr int kIconSize = 20;
++
++struct Entry {
++  enum class Kind {
++    kNote,       // text only, nothing to choose
++    kParent,     // one folder up
++    kDownloads,  // the places: Downloads, the TV's storage, USB drives
++    kTv,
++    kUsb,
++    kFolder,
++    kFile,
++  };
++
++  bool is_file() const { return kind == Kind::kFile; }
++  bool is_place() const {
++    return kind == Kind::kDownloads || kind == Kind::kTv || kind == Kind::kUsb;
++  }
++
++  Kind kind = Kind::kNote;
++  base::FilePath path;
++  std::u16string name;
++  int64_t size = 0;
++  base::Time modified;
++  bool ticked = false;  // chosen, in a dialog for several files
++};
++
++// What the name chosen for a new file already stands for.
++enum class NameUse { kFree, kFile, kFolder };
++
++NameUse GetNameUse(const base::FilePath& path) {
++  if (base::DirectoryExists(path)) {
++    return NameUse::kFolder;
++  }
++  return base::PathExists(path) ? NameUse::kFile : NameUse::kFree;
++}
++
++// What ReadFolder() is asked for and what it found.
++struct FolderRequest {
++  // The first of these that can be opened is shown, else the list of places.
++  std::vector<base::FilePath> candidates;
++  // The dialog opens: `candidates` come from the caller, not from the list.
++  bool initial = false;
++  std::vector<base::FilePath> download_folders;  // the default one last
++  // Only offer folders that can be written to.
++  bool needs_write = false;
++  // The name suggested for a new file. Comes back with " (1)" added if taken.
++  base::FilePath::StringType new_name;
++};
++
++struct FolderContents {
++  base::FilePath folder;  // empty: `entries` is the list of places
++  bool writable = false;
++  std::vector<Entry> places;
++  std::vector<Entry> entries;
++  base::FilePath::StringType new_name;
++};
++
++bool CanOpenFolder(const base::FilePath& path, bool needs_write) {
++  return path.IsAbsolute() && base::DirectoryExists(path) &&
++         base::PathIsReadable(path) &&
++         (!needs_write || base::PathIsWritable(path));
++}
++
++// The USB drives this app can see, from the mount table. Some webOS versions
++// show apps none; then the list is empty. A drive mounted in several places is
++// listed once, preferably where webOS itself mounts it.
++std::vector<base::FilePath> UsbDrives() {
++  std::map<dev_t, base::FilePath> drives;
++  FILE* mounts = setmntent("/proc/self/mounts", "r");
++  if (!mounts) {
++    return {};
++  }
++  struct mntent entry;
++  char buffer[4096];
++  while (getmntent_r(mounts, &entry, buffer, sizeof(buffer))) {
++    // The TV's own storage is eMMC (/dev/mmcblk...).
++    if (!base::StartsWith(entry.mnt_fsname, "/dev/sd")) {
++      continue;
++    }
++    struct stat info;
++    if (stat(entry.mnt_dir, &info) != 0 || !S_ISDIR(info.st_mode)) {
++      continue;
++    }
++    const base::FilePath path(entry.mnt_dir);
++    base::FilePath& known = drives[info.st_dev];
++    if (known.empty() || (base::FilePath(kUsbRoot).IsParent(path) &&
++                          !base::FilePath(kUsbRoot).IsParent(known))) {
++      known = path;
++    }
++  }
++  endmntent(mounts);
++
++  std::vector<base::FilePath> paths;
++  for (const auto& [device, path] : drives) {
++    paths.push_back(path);
++  }
++  std::ranges::sort(paths);
++  return paths;
++}
++
++// True if a new file must not get this name: it is taken, or it is a web page
++// and the folder a complete page is saved with ("name_files") is.
++bool IsNameTaken(const base::FilePath& path) {
++  if (base::PathExists(path)) {
++    return true;
++  }
++  if (!path.MatchesExtension(FILE_PATH_LITERAL(".html")) &&
++      !path.MatchesExtension(FILE_PATH_LITERAL(".htm"))) {
++    return false;
++  }
++  return base::PathExists(
++      base::FilePath(path.RemoveExtension().value() + "_files"));
++}
++
++base::FilePath::StringType FreeName(const base::FilePath& folder,
++                                    const base::FilePath::StringType& name) {
++  const base::FilePath path = folder.Append(name);
++  for (int i = 0; i <= base::kMaxUniqueFiles; ++i) {
++    const base::FilePath candidate =
++        i == 0 ? path
++               : path.InsertBeforeExtensionASCII(
++                     base::StrCat({" (", base::NumberToString(i), ")"}));
++    if (!IsNameTaken(candidate)) {
++      return candidate.BaseName().value();
++    }
++  }
++  return name;
++}
++
++// True if `path` is one of `places` or inside one.
++bool IsInPlace(const std::vector<Entry>& places, const base::FilePath& path) {
++  return std::ranges::any_of(places, [&](const Entry& place) {
++    return place.path == path || place.path.IsParent(path);
++  });
++}
++
++// Touches the disk: call it where blocking is allowed.
++FolderContents ReadFolder(FolderRequest request) {
++  FolderContents contents;
++  if (request.needs_write && !request.download_folders.empty()) {
++    // Chrome creates it with the first download.
++    base::CreateDirectory(request.download_folders.back());
++  }
++  auto add_place = [&](Entry::Kind kind, const base::FilePath& path) {
++    if (CanOpenFolder(path, request.needs_write)) {
++      contents.places.push_back({.kind = kind, .path = path});
++    }
++  };
++  for (const base::FilePath& path : request.download_folders) {
++    add_place(Entry::Kind::kDownloads, path);
++  }
++  add_place(Entry::Kind::kTv, base::FilePath(kTvStorage));
++  for (const base::FilePath& path : UsbDrives()) {
++    add_place(Entry::Kind::kUsb, path);
++  }
++
++  for (const base::FilePath& path : request.candidates) {
++    // The dialog starts in one of the places or below. (Chrome suggests the
++    // home folder, for one, when the download folder can't be written to.)
++    if (request.initial && !IsInPlace(contents.places, path)) {
++      continue;
++    }
++    // A folder chosen from the list opens even if it can't be written to: a
++    // folder inside may be. The dialog's button is off meanwhile.
++    if (CanOpenFolder(path, request.initial && request.needs_write)) {
++      contents.folder = path;
++      break;
++    }
++  }
++  if (contents.folder.empty()) {
++    contents.entries = contents.places;
++    contents.new_name = request.new_name;
++    return contents;
++  }
++
++  contents.writable = base::PathIsWritable(contents.folder);
++  if (!request.new_name.empty()) {
++    contents.new_name = FreeName(contents.folder, request.new_name);
++  }
++  base::FileEnumerator files(
++      contents.folder, /*recursive=*/false,
++      base::FileEnumerator::FILES | base::FileEnumerator::DIRECTORIES);
++  for (base::FilePath path = files.Next(); !path.empty(); path = files.Next()) {
++    const base::FilePath::StringType name = path.BaseName().value();
++    // Hidden files, and Windows' own folders on USB drives.
++    if (name.starts_with('.') || name == "$RECYCLE.BIN" ||
++        name == "System Volume Information") {
++      continue;
++    }
++    const base::FileEnumerator::FileInfo info = files.GetInfo();
++    contents.entries.push_back(
++        {.kind = info.IsDirectory() ? Entry::Kind::kFolder : Entry::Kind::kFile,
++         .path = path,
++         .name = path.BaseName().LossyDisplayName(),
++         .size = info.GetSize(),
++         .modified = info.GetLastModifiedTime()});
++  }
++  std::ranges::sort(contents.entries, [](const Entry& a, const Entry& b) {
++    if (a.is_file() != b.is_file()) {
++      return b.is_file();  // folders first
++    }
++    return base::FilePath::CompareLessIgnoreCase(a.path.value(),
++                                                 b.path.value());
++  });
++  return contents;
++}
++
++////////////////////////////////////////////////////////////////////////////////
++// The list of files and folders. It draws its rows itself, only the visible
++// ones, so folders with thousands of files open quickly.
++//
++// Up and Down move the selection, OK chooses it, Left goes one folder up and
++// Right goes on to the buttons. With the pointer a click opens a folder and
++// selects a file; a second click on the file chooses it.
++class WebosFileList : public views::View {
++  METADATA_HEADER(WebosFileList, views::View)
++
++ public:
++  WebosFileList(base::RepeatingClosure on_selected,
++                base::RepeatingClosure on_chosen,
++                base::RepeatingClosure on_up,
++                base::RepeatingClosure on_right)
++      : on_selected_(std::move(on_selected)),
++        on_chosen_(std::move(on_chosen)),
++        on_up_(std::move(on_up)),
++        on_right_(std::move(on_right)) {
++    SetFocusBehavior(FocusBehavior::ALWAYS);
++    GetViewAccessibility().SetRole(ax::mojom::Role::kListBox);
++  }
++
++  WebosFileList(const WebosFileList&) = delete;
++  WebosFileList& operator=(const WebosFileList&) = delete;
++  ~WebosFileList() override = default;
++
++  const std::vector<Entry>& rows() const { return rows_; }
++
++  const Entry* selected() const {
++    return selected_ < rows_.size() ? &rows_[selected_] : nullptr;
++  }
++
++  void SetRows(std::vector<Entry> rows, size_t selected) {
++    rows_ = std::move(rows);
++    selected_ = selected;
++    clicked_.reset();
++    hovered_.reset();
++    // The scroll view follows with its next layout, but the row has to be
++    // scrolled to within the new size.
++    SetSize(gfx::Size(width(), GetHeightForWidth(width())));
++    PreferredSizeChanged();
++    SchedulePaint();
++    // With the first folder or file selected, "one folder up" stays in view.
++    ScrollRectToVisible(selected_ == 1
++                            ? gfx::UnionRects(RowBounds(0), RowBounds(1))
++                            : RowBounds(selected_));
++    on_selected_.Run();
++  }
++
++  void ToggleTick() {
++    if (selected_ < rows_.size()) {
++      rows_[selected_].ticked = !rows_[selected_].ticked;
++      SchedulePaintInRect(RowBounds(selected_));
++    }
++  }
++
++  // views::View:
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    return gfx::Size(available_size.width().value_or(width()),
++                     static_cast<int>(rows_.size()) * kRowHeight);
++  }
++
++  // The dialog's default button would get OK before the list does, and the list
++  // could neither open a folder nor tick a file with it.
++  bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override {
++    return event.key_code() == ui::VKEY_RETURN;
++  }
++
++  bool OnKeyPressed(const ui::KeyEvent& event) override {
++    const size_t page =
++        std::max(1, GetVisibleBounds().height() / kRowHeight - 1);
++    const size_t last = rows_.empty() ? 0 : rows_.size() - 1;
++    switch (event.key_code()) {
++      case ui::VKEY_UP:
++        if (selected_ == 0) {
++          GetFocusManager()->AdvanceFocus(/*reverse=*/true);
++        } else {
++          Select(selected_ - 1);
++        }
++        return true;
++      case ui::VKEY_DOWN:
++        if (selected_ >= last) {
++          GetFocusManager()->AdvanceFocus(/*reverse=*/false);
++        } else {
++          Select(selected_ + 1);
++        }
++        return true;
++      case ui::VKEY_PRIOR:
++        Select(selected_ - std::min(selected_, page));
++        return true;
++      case ui::VKEY_NEXT:
++        Select(std::min(selected_ + page, last));
++        return true;
++      case ui::VKEY_HOME:
++        Select(0);
++        return true;
++      case ui::VKEY_END:
++        Select(last);
++        return true;
++      case ui::VKEY_LEFT:
++        on_up_.Run();
++        return true;
++      case ui::VKEY_RIGHT:
++        on_right_.Run();
++        return true;
++      case ui::VKEY_RETURN:
++      case ui::VKEY_SPACE:
++        on_chosen_.Run();
++        return true;
++      default:
++        return false;
++    }
++  }
++
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    RequestFocus();
++    const std::optional<size_t> row = RowAt(event.location());
++    if (!event.IsOnlyLeftMouseButton() || !row) {
++      return false;
++    }
++    Select(*row);
++    return true;
++  }
++
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    const std::optional<size_t> row = RowAt(event.location());
++    if (!row || *row != selected_) {
++      return;  // moved away while pressed
++    }
++    const bool again = clicked_ == row;
++    clicked_ = row;
++    if (!rows_[*row].is_file() || again || files_choose_on_click_) {
++      on_chosen_.Run();
++    }
++  }
++
++  void OnMouseMoved(const ui::MouseEvent& event) override {
++    SetHovered(RowAt(event.location()));
++  }
++
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    SetHovered(std::nullopt);
++  }
++
++  void OnFocus() override { SchedulePaint(); }
++  void OnBlur() override { SchedulePaint(); }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    views::View::OnPaint(canvas);
++    gfx::Rect clip;
++    if (rows_.empty() || !canvas->GetClipBounds(&clip)) {
++      return;
++    }
++    const size_t first = std::max(0, clip.y() / kRowHeight);
++    const size_t end = std::min<size_t>(
++        rows_.size(), std::max(0, clip.bottom() + kRowHeight - 1) / kRowHeight);
++    for (size_t row = first; row < end; ++row) {
++      PaintRow(canvas, row);
++    }
++  }
++
++  // In a dialog for several files, and for the name of a new one, a click on a
++  // file ticks it or takes its name at once.
++  void set_files_choose_on_click(bool value) { files_choose_on_click_ = value; }
++
++ private:
++  gfx::Rect RowBounds(size_t row) const {
++    return gfx::Rect(0, static_cast<int>(row) * kRowHeight, width(),
++                     kRowHeight);
++  }
++
++  std::optional<size_t> RowAt(const gfx::Point& point) const {
++    if (point.y() < 0 || !HitTestPoint(point)) {
++      return std::nullopt;
++    }
++    const size_t row = point.y() / kRowHeight;
++    return row < rows_.size() ? std::make_optional(row) : std::nullopt;
++  }
++
++  void Select(size_t row) {
++    if (row >= rows_.size()) {
++      return;
++    }
++    if (row != selected_) {
++      SchedulePaintInRect(RowBounds(selected_));
++      selected_ = row;
++      clicked_.reset();
++      SchedulePaintInRect(RowBounds(selected_));
++      on_selected_.Run();
++    }
++    ScrollRectToVisible(RowBounds(row));
++  }
++
++  void SetHovered(std::optional<size_t> row) {
++    if (row == hovered_) {
++      return;
++    }
++    for (const std::optional<size_t>& changed : {row, hovered_}) {
++      if (changed) {
++        SchedulePaintInRect(RowBounds(*changed));
++      }
++    }
++    hovered_ = row;
++  }
++
++  static const gfx::VectorIcon& IconFor(const Entry& entry) {
++    if (entry.ticked) {
++      return vector_icons::kCheckCircleFilledIcon;
++    }
++    switch (entry.kind) {
++      case Entry::Kind::kParent:
++        return vector_icons::kArrowBackIcon;
++      case Entry::Kind::kDownloads:
++        return vector_icons::kDownloadIcon;
++      case Entry::Kind::kUsb:
++        return vector_icons::kUsbIcon;
++      case Entry::Kind::kTv:
++      case Entry::Kind::kFolder:
++        return vector_icons::kFolderFilledIcon;
++      case Entry::Kind::kNote:
++      case Entry::Kind::kFile:
++        return vector_icons::kDescriptionIcon;
++    }
++  }
++
++  // The right-hand column: size and date of a file, where a place is.
++  static std::u16string DetailFor(const Entry& entry) {
++    if (entry.is_file()) {
++      return base::StrCat({ui::FormatBytes(base::ByteSize(static_cast<uint64_t>(
++                               std::max<int64_t>(0, entry.size)))),
++                           u"   ", base::TimeFormatShortDate(entry.modified)});
++    }
++    return entry.is_place() ? entry.path.LossyDisplayName() : std::u16string();
++  }
++
++  void PaintRow(gfx::Canvas* canvas, size_t row) const {
++    const Entry& entry = rows_[row];
++    const ui::ColorProvider* colors = GetColorProvider();
++    const bool selected = row == selected_ && entry.kind != Entry::Kind::kNote;
++    gfx::Rect bounds = RowBounds(row);
++    if (selected) {
++      canvas->FillRect(
++          bounds, colors->GetColor(
++                      HasFocus() ? ui::kColorTableBackgroundSelectedFocused
++                                 : ui::kColorTableBackgroundSelectedUnfocused));
++    } else if (row == hovered_) {
++      canvas->FillRect(bounds,
++                       colors->GetColor(ui::kColorSysStateHoverOnSubtle));
++    }
++    const SkColor text_color = colors->GetColor(
++        !selected    ? ui::kColorTableForeground
++        : HasFocus() ? ui::kColorTableForegroundSelectedFocused
++                     : ui::kColorTableForegroundSelectedUnfocused);
++    const SkColor detail_color =
++        selected ? text_color
++                 : colors->GetColor(ui::kColorLabelForegroundSecondary);
++
++    bounds.Inset(gfx::Insets::VH(0, kRowPadding));
++    if (entry.kind != Entry::Kind::kNote) {
++      gfx::Rect icon(bounds.x(), bounds.y() + (kRowHeight - kIconSize) / 2,
++                     kIconSize, kIconSize);
++      icon = GetMirroredRect(icon);
++      canvas->DrawImageInt(
++          gfx::CreateVectorIcon(IconFor(entry), kIconSize, text_color),
++          icon.x(), icon.y());
++    }
++    bounds.Inset(gfx::Insets::TLBR(0, kIconSize + kRowPadding, 0, 0));
++
++    const gfx::FontList& font = views::TypographyProvider::Get().GetFont(
++        views::style::CONTEXT_LABEL, views::style::STYLE_PRIMARY);
++    const std::u16string detail = DetailFor(entry);
++    if (!detail.empty()) {
++      const int detail_width =
++          std::min(gfx::GetStringWidth(detail, font), bounds.width() / 2);
++      gfx::Rect detail_bounds = bounds;
++      detail_bounds.set_x(bounds.right() - detail_width);
++      detail_bounds.set_width(detail_width);
++      canvas->DrawStringRect(detail, font, detail_color,
++                             GetMirroredRect(detail_bounds));
++      bounds.set_width(
++          std::max(0, bounds.width() - detail_width - kRowPadding));
++    }
++    // Keeps the end of a long name visible: the extension.
++    canvas->DrawStringRect(
++        gfx::ElideText(entry.name, font, bounds.width(), gfx::ELIDE_MIDDLE),
++        font, text_color, GetMirroredRect(bounds));
++  }
++
++  std::vector<Entry> rows_;
++  size_t selected_ = 0;
++  std::optional<size_t> hovered_;
++  // The row the last click was on, unless the selection has moved since.
++  std::optional<size_t> clicked_;
++  bool files_choose_on_click_ = false;
++
++  const base::RepeatingClosure on_selected_;
++  const base::RepeatingClosure on_chosen_;
++  const base::RepeatingClosure on_up_;
++  const base::RepeatingClosure on_right_;
++};
++
++BEGIN_METADATA(WebosFileList)
++END_METADATA
++
++////////////////////////////////////////////////////////////////////////////////
++// The dialog. It starts in the folder the caller suggests, else in the download
++// folder. Above that are the places: Downloads, the TV's storage and USB
++// drives, as far as the app can open them. OK, Back and the arrows of the
++// remote work as in the browser's other dialogs; Back cancels.
++class WebosSelectFileDialog : public ui::SelectFileDialog,
++                              public views::TextfieldController,
++                              public views::WidgetObserver {
++ public:
++  WebosSelectFileDialog(Listener* listener,
++                        std::unique_ptr<ui::SelectFilePolicy> policy)
++      : ui::SelectFileDialog(listener, std::move(policy)) {}
++
++  WebosSelectFileDialog(const WebosSelectFileDialog&) = delete;
++  WebosSelectFileDialog& operator=(const WebosSelectFileDialog&) = delete;
++
++  // ui::BaseShellDialog:
++  bool IsRunning(gfx::NativeWindow owning_window) const override {
++    return widget_ && owning_window &&
++           widget_->parent() ==
++               views::Widget::GetTopLevelWidgetForNativeView(owning_window);
++  }
++
++  void ListenerDestroyed() override {
++    listener_ = nullptr;
++    CloseDialog();
++  }
++
++  // views::TextfieldController:
++  void ContentsChanged(views::Textfield* sender,
++                       const std::u16string& new_contents) override {
++    ForgetReplaceQuestion();
++    UpdateButton();
++  }
++
++  // views::WidgetObserver:
++  void OnWidgetDestroying(views::Widget* widget) override {
++    // The window the dialog belongs to is closing.
++    widget_observation_.Reset();
++    ForgetViews();
++    Finish({});
++  }
++
++ protected:
++  // ui::SelectFileDialog:
++  void SelectFileImpl(Type type,
++                      const std::u16string& title,
++                      const base::FilePath& default_path,
++                      const FileTypeInfo* file_types,
++                      int file_type_index,
++                      const base::FilePath::StringType& default_extension,
++                      gfx::NativeWindow owning_window,
++                      const GURL* caller) override {
++    views::Widget* owner = OwnerFor(owning_window);
++    if (widget_ || !owner) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(&WebosSelectFileDialog::ReportCancel,
++                                    weak_factory_.GetWeakPtr()));
++      return;
++    }
++
++    type_ = type;
++    default_extension_ = default_extension;
++    // A new download folder has to be writable. A website may ask for a folder
++    // just to read it.
++    needs_write_ =
++        type == SELECT_SAVEAS_FILE || (type == SELECT_FOLDER && !caller);
++    folder_.clear();
++    contents_ = FolderContents();
++    replace_path_.clear();
++    finished_ = false;
++    SetFilters(file_types, file_type_index);
++    SetDownloadFolders();
++
++    FolderRequest request;
++    request.initial = true;
++    if (type == SELECT_SAVEAS_FILE) {
++      request.candidates.push_back(default_path.DirName());
++      request.new_name = default_path.BaseName().value();
++    } else if (!default_path.empty()) {
++      request.candidates.push_back(default_path);
++      request.candidates.push_back(default_path.DirName());
++    }
++    request.candidates.insert(request.candidates.end(),
++                              download_folders_.begin(),
++                              download_folders_.end());
++
++    CreateDialog(owner, title.empty() ? DefaultTitle() : title);
++    Read(std::move(request));
++  }
++
++  bool HasMultipleFileTypeChoicesImpl() override { return filters_.size() > 1; }
++
++ private:
++  struct Filter {
++    std::u16string description;
++    std::vector<base::FilePath::StringType> extensions;  // empty: all files
++
++    bool Matches(const base::FilePath& path) const {
++      return extensions.empty() ||
++             std::ranges::any_of(extensions, [&](const auto& extension) {
++               return base::EndsWith(path.value(), "." + extension,
++                                     base::CompareCase::INSENSITIVE_ASCII);
++             });
++    }
++  };
++
++  ~WebosSelectFileDialog() override { CloseDialog(); }
++
++  // The window the dialog belongs to: the caller's, else the active browser's.
++  static views::Widget* OwnerFor(gfx::NativeWindow window) {
++    if (!window || !window->GetRootWindow()) {
++      BrowserWindowInterface* browser =
++          GetLastActiveBrowserWindowInterfaceWithAnyProfile();
++      window = browser && browser->GetWindow()
++                   ? browser->GetWindow()->GetNativeWindow()
++                   : gfx::NativeWindow();
++    }
++    return window ? views::Widget::GetTopLevelWidgetForNativeView(window)
++                  : nullptr;
++  }
++
++  bool ChoosesFolder() const {
++    return type_ == SELECT_FOLDER || type_ == SELECT_UPLOAD_FOLDER ||
++           type_ == SELECT_EXISTING_FOLDER;
++  }
++
++  std::u16string DefaultTitle() const {
++    switch (type_) {
++      case SELECT_UPLOAD_FOLDER:
++        return l10n_util::GetStringUTF16(IDS_SELECT_UPLOAD_FOLDER_DIALOG_TITLE);
++      case SELECT_FOLDER:
++      case SELECT_EXISTING_FOLDER:
++        return l10n_util::GetStringUTF16(IDS_SELECT_FOLDER_DIALOG_TITLE);
++      case SELECT_SAVEAS_FILE:
++        return l10n_util::GetStringUTF16(IDS_SAVE_AS_DIALOG_TITLE);
++      case SELECT_OPEN_MULTI_FILE:
++        return l10n_util::GetStringUTF16(IDS_OPEN_FILES_DIALOG_TITLE);
++      default:
++        return l10n_util::GetStringUTF16(IDS_OPEN_FILE_DIALOG_TITLE);
++    }
++  }
++
++  std::u16string ButtonLabel() const {
++    switch (type_) {
++      case SELECT_UPLOAD_FOLDER:
++        return l10n_util::GetStringUTF16(
++            IDS_SELECT_UPLOAD_FOLDER_DIALOG_UPLOAD_BUTTON);
++      case SELECT_FOLDER:
++      case SELECT_EXISTING_FOLDER:
++        return l10n_util::GetStringUTF16(IDS_BOOKMARKS_CHECKBOX_LABEL);
++      case SELECT_SAVEAS_FILE:
++        return l10n_util::GetStringUTF16(IDS_SAVE);
++      default:
++        return l10n_util::GetStringUTF16(IDS_OPEN);
++    }
++  }
++
++  // Filter i of `filters_` is file type i + 1 for the caller.
++  void SetFilters(const FileTypeInfo* file_types, int file_type_index) {
++    filters_.clear();
++    filter_ = 0;
++    if (file_types && !ChoosesFolder()) {
++      for (size_t i = 0; i < file_types->extensions.size(); ++i) {
++        Filter filter;
++        std::vector<std::string> patterns;
++        for (const auto& extension : file_types->extensions[i]) {
++          if (!extension.empty()) {
++            filter.extensions.push_back(extension);
++            patterns.push_back("*." + extension);
++          }
++        }
++        if (i < file_types->extension_description_overrides.size()) {
++          filter.description = file_types->extension_description_overrides[i];
++        }
++        if (filter.description.empty()) {
++          filter.description =
++              patterns.empty()
++                  ? l10n_util::GetStringUTF16(IDS_SAVEAS_ALL_FILES)
++                  : gfx::TruncateString(
++                        base::UTF8ToUTF16(base::JoinString(patterns, ", ")), 40,
++                        gfx::CHARACTER_BREAK);
++        }
++        filters_.push_back(std::move(filter));
++      }
++    }
++    if (filters_.empty() || file_types->include_all_files) {
++      filters_.push_back({l10n_util::GetStringUTF16(IDS_SAVEAS_ALL_FILES), {}});
++    }
++    if (file_type_index > 0 &&
++        static_cast<size_t>(file_type_index) <= filters_.size()) {
++      filter_ = file_type_index - 1;
++    }
++  }
++
++  // The download folder from the settings, and the default one if it is another
++  // (the one from the settings may be on a USB drive that isn't there).
++  void SetDownloadFolders() {
++    download_folders_.clear();
++    if (BrowserWindowInterface* browser =
++            GetLastActiveBrowserWindowInterfaceWithAnyProfile()) {
++      download_folders_.push_back(
++          browser->GetProfile()->GetPrefs()->GetFilePath(
++              prefs::kDownloadDefaultDirectory));
++    }
++    base::FilePath standard;
++    // Not DIR_DEFAULT_DOWNLOADS: that is the app's data folder here.
++    if (base::PathService::Get(chrome::DIR_DEFAULT_DOWNLOADS_SAFE, &standard) &&
++        (download_folders_.empty() || download_folders_[0] != standard)) {
++      download_folders_.push_back(standard);
++    }
++  }
++
++  void CreateDialog(views::Widget* owner, const std::u16string& title) {
++    const gfx::Rect window =
++        owner->GetPrimaryWindowWidget()->GetWindowBoundsInScreen();
++    const int width = std::clamp(window.width() - 160, 320, 880);
++    const int list_height =
++        std::clamp((window.height() - 300) / kRowHeight, 3, 10) * kRowHeight;
++
++    auto contents = std::make_unique<views::View>();
++    contents->SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical, gfx::Insets(), 8));
++
++    // Above the list: LG's keyboard covers the lower part of the screen.
++    if (type_ == SELECT_SAVEAS_FILE) {
++      name_ = contents->AddChildView(std::make_unique<views::Textfield>());
++      name_->GetViewAccessibility().SetName(title);
++      name_->set_controller(this);
++      message_ = contents->AddChildView(std::make_unique<views::Label>());
++      message_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++      message_->SetElideBehavior(gfx::ELIDE_MIDDLE);
++    }
++
++    location_ = contents->AddChildView(std::make_unique<views::Label>());
++    location_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    location_->SetElideBehavior(gfx::ELIDE_HEAD);
++
++    auto list = std::make_unique<WebosFileList>(
++        base::BindRepeating(&WebosSelectFileDialog::UpdateButton,
++                            base::Unretained(this)),
++        base::BindRepeating(&WebosSelectFileDialog::OnRowChosen,
++                            base::Unretained(this)),
++        base::BindRepeating(&WebosSelectFileDialog::GoUp,
++                            base::Unretained(this)),
++        base::BindRepeating(&WebosSelectFileDialog::LeaveList,
++                            base::Unretained(this)));
++    list->GetViewAccessibility().SetName(title);
++    list->set_files_choose_on_click(type_ == SELECT_OPEN_MULTI_FILE ||
++                                    type_ == SELECT_SAVEAS_FILE);
++    // Without layers the scroll view repaints what comes into view, which the
++    // list relies on.
++    auto* scroll = contents->AddChildView(std::make_unique<views::ScrollView>(
++        views::ScrollView::ScrollWithLayers::kDisabled));
++    scroll->SetHorizontalScrollBarMode(
++        views::ScrollView::ScrollBarMode::kDisabled);
++    scroll->ClipHeightTo(list_height, list_height);
++    list_ = scroll->SetContents(std::move(list));
++
++    contents->SetPreferredSize(
++        gfx::Size(width, contents->GetPreferredSize({}).height()));
++
++    dialog_ = std::make_unique<views::DialogDelegate>();
++    dialog_->SetOwnershipOfNewWidget(
++        views::Widget::InitParams::CLIENT_OWNS_WIDGET);
++    dialog_->SetModalType(ui::mojom::ModalType::kWindow);
++    dialog_->SetTitle(title);
++    dialog_->SetShowCloseButton(false);
++    dialog_->SetButtonLabel(ui::mojom::DialogButton::kOk, ButtonLabel());
++    dialog_->SetButtonEnabled(ui::mojom::DialogButton::kOk, false);
++    // The dialog closes itself once it has an answer, in Finish().
++    dialog_->SetAcceptCallbackWithClose(base::BindRepeating(
++        &WebosSelectFileDialog::OnAccept, base::Unretained(this)));
++    dialog_->set_margins(
++        views::LayoutProvider::Get()->GetDialogInsetsForContentType(
++            views::DialogContentType::kControl,
++            views::DialogContentType::kControl));
++    dialog_->SetContentsView(std::move(contents));
++    dialog_->SetInitiallyFocusedView(list_);
++    if (filters_.size() > 1) {
++      std::vector<ui::SimpleComboboxModel::Item> items;
++      for (const Filter& filter : filters_) {
++        items.emplace_back(filter.description);
++      }
++      auto types = std::make_unique<views::Combobox>(
++          std::make_unique<ui::SimpleComboboxModel>(std::move(items)));
++      types->GetViewAccessibility().SetName(title);
++      types->SetSelectedIndex(filter_);
++      types->SetCallback(base::BindRepeating(
++          &WebosSelectFileDialog::OnFilterChanged, base::Unretained(this)));
++      types_ = dialog_->SetExtraView(std::move(types));
++    }
++
++    widget_ = base::WrapUnique(views::DialogDelegate::CreateDialogWidget(
++        dialog_.get(), gfx::NativeWindow(), owner->GetNativeView()));
++    // Back, or the Cancel button.
++    widget_->MakeCloseSynchronous(base::BindOnce(
++        &WebosSelectFileDialog::OnCloseRequested, base::Unretained(this)));
++    widget_observation_.Observe(widget_.get());
++    gfx::Rect bounds = window;
++    bounds.ClampToCenteredSize(widget_->GetRootView()->GetPreferredSize({}));
++    widget_->SetBounds(bounds);
++    widget_->Show();
++  }
++
++  void ForgetViews() {
++    list_ = nullptr;
++    location_ = nullptr;
++    message_ = nullptr;
++    name_ = nullptr;
++    types_ = nullptr;
++  }
++
++  void CloseDialog() {
++    weak_factory_.InvalidateWeakPtrs();
++    widget_observation_.Reset();
++    ForgetViews();
++    widget_.reset();
++    dialog_.reset();
++  }
++
++  void Read(FolderRequest request) {
++    request.download_folders = download_folders_;
++    request.needs_write = needs_write_;
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(&ReadFolder, std::move(request)),
++        base::BindOnce(&WebosSelectFileDialog::OnRead,
++                       weak_factory_.GetWeakPtr(), ++last_read_));
++  }
++
++  // Shows `folder`, or the places if it is empty or can't be opened.
++  void Open(const base::FilePath& folder) {
++    FolderRequest request;
++    if (!folder.empty()) {
++      request.candidates.push_back(folder);
++    }
++    Read(std::move(request));
++  }
++
++  void OnRead(int read, FolderContents contents) {
++    if (read != last_read_ || !list_ || finished_) {
++      return;  // another folder was opened meanwhile
++    }
++    const base::FilePath came_from = folder_;
++    contents_ = std::move(contents);
++    folder_ = contents_.folder;
++    for (std::vector<Entry>* entries :
++         {&contents_.places, &contents_.entries}) {
++      for (Entry& entry : *entries) {
++        if (entry.is_place()) {
++          entry.name = PlaceName(entry);
++        }
++      }
++    }
++    location_->SetText(LocationText());
++    ForgetReplaceQuestion();
++    ShowRows(came_from);
++    if (name_ && !contents_.new_name.empty()) {
++      name_->SetText(base::FilePath(contents_.new_name).LossyDisplayName());
++      UpdateButton();
++      // The suggested name is usually fine: OK saves.
++      if (views::View* save = dialog_->GetOkButton(); save->GetEnabled()) {
++        save->RequestFocus();
++      }
++    }
++  }
++
++  // The current folder as "Downloads/Holiday": the TV's own path to a place
++  // says nothing to the user.
++  std::u16string LocationText() const {
++    const Entry* place = nullptr;
++    for (const Entry& entry : contents_.places) {
++      if ((entry.path == folder_ || entry.path.IsParent(folder_)) &&
++          (!place || place->path.IsParent(entry.path))) {
++        place = &entry;
++      }
++    }
++    if (!place) {
++      return folder_.LossyDisplayName();
++    }
++    base::FilePath below;
++    if (!place->path.AppendRelativePath(folder_, &below)) {
++      return place->name;
++    }
++    return base::StrCat({place->name, u"/", below.LossyDisplayName()});
++  }
++
++  static std::u16string ParentName() {
++    // The text has square brackets around it.
++    return std::u16string(base::TrimString(
++        l10n_util::GetStringUTF16(IDS_DIRECTORY_LISTING_PARENT), u"[]",
++        base::TRIM_ALL));
++  }
++
++  static std::u16string PlaceName(const Entry& entry) {
++    switch (entry.kind) {
++      case Entry::Kind::kDownloads:
++        return l10n_util::GetStringUTF16(IDS_TOOLTIP_DOWNLOAD_ICON);
++      case Entry::Kind::kUsb:
++        return base::StrCat({l10n_util::GetStringUTF16(IDS_DEVICE_LOG_TYPE_USB),
++                             u" (", entry.path.BaseName().LossyDisplayName(),
++                             u")"});
++      default:
++        return u"TV";  // not translated: Chromium has no string for it
++    }
++  }
++
++  // Fills the list for the current folder and file type, and selects the
++  // folder we came from, else the first row below "one folder up".
++  void ShowRows(const base::FilePath& select) {
++    std::vector<Entry> rows;
++    if (!folder_.empty()) {
++      rows.push_back({.kind = Entry::Kind::kParent, .name = ParentName()});
++    }
++    const size_t first = rows.size();
++    for (const Entry& entry : contents_.entries) {
++      if (!entry.is_file() ||
++          (!ChoosesFolder() && filters_[filter_].Matches(entry.path))) {
++        rows.push_back(entry);
++      }
++    }
++    if (rows.size() == first) {
++      rows.push_back(
++          {.kind = Entry::Kind::kNote,
++           .name = l10n_util::GetStringUTF16(IDS_APP_MENU_EMPTY_SUBMENU)});
++    }
++    size_t selected = first;
++    if (rows[first].kind == Entry::Kind::kNote) {
++      selected = 0;
++    } else if (!select.empty()) {
++      const auto it = std::ranges::find(rows, select, &Entry::path);
++      if (it != rows.end()) {
++        selected = it - rows.begin();
++      }
++    }
++    list_->SetRows(std::move(rows), selected);
++  }
++
++  void OnFilterChanged() {
++    const Filter& before = filters_[filter_];
++    filter_ = types_->GetSelectedIndex().value_or(0);
++    const Filter& now = filters_[filter_];
++    if (name_ && !before.extensions.empty() && !now.extensions.empty()) {
++      const base::FilePath name =
++          base::FilePath::FromUTF16Unsafe(name_->GetText());
++      if (before.Matches(name) && !now.Matches(name)) {
++        name_->SetText(
++            name.ReplaceExtension(now.extensions[0]).LossyDisplayName());
++      }
++    }
++    ForgetReplaceQuestion();
++    ShowRows(base::FilePath());
++  }
++
++  void GoUp() {
++    if (folder_.empty()) {
++      return;
++    }
++    const base::FilePath parent = folder_.DirName();
++    const bool is_place =
++        std::ranges::find(contents_.places, folder_, &Entry::path) !=
++        contents_.places.end();
++    Open(!is_place && IsInPlace(contents_.places, parent) ? parent
++                                                          : base::FilePath());
++  }
++
++  // Right in the list: to the button if it can be used, so that OK takes what
++  // is chosen. Cancel comes first in the focus order.
++  void LeaveList() {
++    views::View* button = dialog_->GetOkButton();
++    if (button->GetEnabled()) {
++      button->RequestFocus();
++    } else {
++      list_->GetFocusManager()->AdvanceFocus(/*reverse=*/false);
++    }
++  }
++
++  // OK on a row of the list, or a click.
++  void OnRowChosen() {
++    const Entry* entry = list_->selected();
++    if (!entry || finished_) {
++      return;
++    }
++    switch (entry->kind) {
++      case Entry::Kind::kNote:
++        return;
++      case Entry::Kind::kParent:
++        GoUp();
++        return;
++      case Entry::Kind::kDownloads:
++      case Entry::Kind::kTv:
++      case Entry::Kind::kUsb:
++      case Entry::Kind::kFolder:
++        Open(entry->path);
++        return;
++      case Entry::Kind::kFile:
++        break;
++    }
++    if (type_ == SELECT_SAVEAS_FILE) {
++      name_->SetText(entry->name);
++      ForgetReplaceQuestion();
++      UpdateButton();
++    } else if (type_ == SELECT_OPEN_MULTI_FILE) {
++      list_->ToggleTick();
++      UpdateButton();
++    } else {
++      Finish({entry->path});
++    }
++  }
++
++  std::vector<base::FilePath> ChosenFiles() const {
++    std::vector<base::FilePath> files;
++    for (const Entry& entry : list_->rows()) {
++      if (entry.ticked) {
++        files.push_back(entry.path);
++      }
++    }
++    if (files.empty() && list_->selected() && list_->selected()->is_file()) {
++      files.push_back(list_->selected()->path);
++    }
++    return files;
++  }
++
++  void UpdateButton() {
++    if (!dialog_ || !list_) {
++      return;
++    }
++    bool enabled = !folder_.empty() && (!needs_write_ || contents_.writable);
++    if (name_) {
++      enabled = enabled && !NewFileName().empty();
++    } else if (!ChoosesFolder()) {
++      const size_t count = ChosenFiles().size();
++      enabled = count > 0;
++      if (type_ == SELECT_OPEN_MULTI_FILE) {
++        dialog_->SetButtonLabel(
++            ui::mojom::DialogButton::kOk,
++            count > 1 ? base::StrCat({ButtonLabel(), u" (",
++                                      base::NumberToString16(count), u")"})
++                      : ButtonLabel());
++      }
++    }
++    dialog_->SetButtonEnabled(ui::mojom::DialogButton::kOk, enabled);
++  }
++
++  // The name typed for the new file, made valid, or empty.
++  base::FilePath::StringType NewFileName() const {
++    std::u16string text(base::TrimWhitespace(name_->GetText(), base::TRIM_ALL));
++    base::FilePath::StringType name = base::UTF16ToUTF8(text);
++    if (name.empty() || name == "." || name == "..") {
++      return base::FilePath::StringType();
++    }
++    base::i18n::ReplaceIllegalCharactersInPath(&name, '_');
++    const base::FilePath path(name);
++    if (path.FinalExtension().empty()) {
++      const Filter& filter = filters_[filter_];
++      const base::FilePath::StringType extension = !filter.extensions.empty()
++                                                       ? filter.extensions[0]
++                                                       : default_extension_;
++      if (!extension.empty()) {
++        return path.AddExtension(extension).value();
++      }
++    }
++    return name;
++  }
++
++  // The button. Returns false: the dialog closes in Finish().
++  bool OnAccept() {
++    if (finished_) {
++      return false;
++    }
++    if (ChoosesFolder()) {
++      Finish({folder_});
++    } else if (type_ == SELECT_SAVEAS_FILE) {
++      const base::FilePath path =
++          GetShortenedFilePath(folder_.Append(NewFileName()));
++      if (path == replace_path_) {
++        Finish({path});  // "Replace"
++      } else {
++        base::ThreadPool::PostTaskAndReplyWithResult(
++            FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++            base::BindOnce(&GetNameUse, path),
++            base::BindOnce(&WebosSelectFileDialog::OnNameChecked,
++                           weak_factory_.GetWeakPtr(), path));
++      }
++    } else {
++      Finish(ChosenFiles());
++    }
++    return false;
++  }
++
++  void OnNameChecked(const base::FilePath& path, NameUse use) {
++    if (finished_ || !name_ ||
++        path != GetShortenedFilePath(folder_.Append(NewFileName()))) {
++      return;  // changed meanwhile
++    }
++    if (use == NameUse::kFolder) {
++      Open(path);
++      return;
++    }
++    if (use == NameUse::kFree) {
++      Finish({path});
++      return;
++    }
++    replace_path_ = path;
++    message_->SetText(base::StrCat(
++        {path.BaseName().LossyDisplayName(), u" already exists. Replace it?"}));
++    dialog_->SetButtonLabel(ui::mojom::DialogButton::kOk, u"Replace");
++  }
++
++  void ForgetReplaceQuestion() {
++    if (replace_path_.empty() || !dialog_) {
++      return;
++    }
++    replace_path_.clear();
++    message_->SetText(std::u16string());
++    dialog_->SetButtonLabel(ui::mojom::DialogButton::kOk, ButtonLabel());
++  }
++
++  void OnCloseRequested(views::Widget::ClosedReason reason) { Finish({}); }
++
++  // Ends the dialog with the chosen paths, none to cancel. Called from the
++  // dialog's own controls, so closing it and telling the listener wait until
++  // they are done.
++  void Finish(std::vector<base::FilePath> paths) {
++    if (finished_) {
++      return;
++    }
++    finished_ = true;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&WebosSelectFileDialog::Report,
++                       weak_factory_.GetWeakPtr(), std::move(paths)));
++  }
++
++  void Report(std::vector<base::FilePath> paths) {
++    // The listener usually lets go of this object.
++    scoped_refptr<WebosSelectFileDialog> keep_alive(this);
++    CloseDialog();
++    if (!listener_) {
++      return;
++    }
++    if (paths.empty()) {
++      listener_->FileSelectionCanceled();
++    } else if (type_ == SELECT_OPEN_MULTI_FILE) {
++      listener_->MultiFilesSelected(
++          ui::FilePathListToSelectedFileInfoList(paths));
++    } else {
++      listener_->FileSelected(ui::SelectedFileInfo(paths[0]),
++                              static_cast<int>(filter_) + 1);
++    }
++  }
++
++  void ReportCancel() {
++    scoped_refptr<WebosSelectFileDialog> keep_alive(this);
++    if (listener_) {
++      listener_->FileSelectionCanceled();
++    }
++  }
++
++  Type type_ = SELECT_NONE;
++  bool needs_write_ = false;
++  base::FilePath::StringType default_extension_;
++  std::vector<Filter> filters_;
++  size_t filter_ = 0;
++  std::vector<base::FilePath> download_folders_;
++
++  // The folder shown, empty for the list of places, and what is in it.
++  base::FilePath folder_;
++  FolderContents contents_;
++  int last_read_ = 0;
++  // The existing file the user was asked about, if they were.
++  base::FilePath replace_path_;
++  bool finished_ = false;
++
++  // `dialog_` has to outlive `widget_`.
++  std::unique_ptr<views::DialogDelegate> dialog_;
++  std::unique_ptr<views::Widget> widget_;
++  raw_ptr<views::Label> location_ = nullptr;
++  raw_ptr<WebosFileList> list_ = nullptr;
++  raw_ptr<views::Textfield> name_ = nullptr;
++  raw_ptr<views::Label> message_ = nullptr;
++  raw_ptr<views::Combobox> types_ = nullptr;
++
++  base::ScopedObservation<views::Widget, views::WidgetObserver>
++      widget_observation_{this};
++  base::WeakPtrFactory<WebosSelectFileDialog> weak_factory_{this};
++};
++
++class WebosSelectFileDialogFactory : public ui::SelectFileDialogFactory {
++ public:
++  // ui::SelectFileDialogFactory:
++  ui::SelectFileDialog* Create(
++      ui::SelectFileDialog::Listener* listener,
++      std::unique_ptr<ui::SelectFilePolicy> policy) override {
++    return new WebosSelectFileDialog(listener, std::move(policy));
++  }
++};
++
++}  // namespace
++
++void InstallWebosFileDialog() {
++  ui::SelectFileDialog::SetFactory(
++      std::make_unique<WebosSelectFileDialogFactory>());
++}
++
++bool WebosFileDialogKeepsArrows(const views::View* focused) {
++  return focused && views::IsViewClass<WebosFileList>(focused);
++}
+diff --git a/src/chrome/browser/ui/views/webos_file_dialog.h b/src/chrome/browser/ui/views/webos_file_dialog.h
+new file mode 100644
+--- /dev/null
++++ b/src/chrome/browser/ui/views/webos_file_dialog.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The WebOS Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_WEBOS_FILE_DIALOG_H_
++#define CHROME_BROWSER_UI_VIEWS_WEBOS_FILE_DIALOG_H_
++
++namespace views {
++class View;
++}
++
++// chromium-native (patch 0114): webOS has no file dialog for apps, and Chrome
++// for Linux only knows the ones of the desktop (the xdg desktop portal, GTK,
++// Qt). After this call the browser draws every ui::SelectFileDialog itself, in
++// its own window. Call it once, on the UI thread, before the first dialog.
++void InstallWebosFileDialog();
++
++// True if `focused` is the file list of such a dialog. It moves its selection
++// with the arrow keys, which move the focus everywhere else in dialogs.
++bool WebosFileDialogKeepsArrows(const views::View* focused);
++
++#endif  // CHROME_BROWSER_UI_VIEWS_WEBOS_FILE_DIALOG_H_
+diff --git a/src/ui/views/controls/combobox/combobox.cc b/src/ui/views/controls/combobox/combobox.cc
+--- a/src/ui/views/controls/combobox/combobox.cc
++++ b/src/ui/views/controls/combobox/combobox.cc
+@@ -393,6 +393,13 @@ void Combobox::OnBoundsChanged(const gfx::Rect& previous_bounds) {
+ }
+ 
+ bool Combobox::SkipDefaultKeyEventProcessing(const ui::KeyEvent& e) {
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0114): OK opens the list. The default button of the
++  // dialog would get it first, and the remote has no Space key.
++  if (e.key_code() == ui::VKEY_RETURN) {
++    return true;
++  }
++#endif
+   // Escape should close the drop down list when it is active, not host UI.
+   if (e.key_code() != ui::VKEY_ESCAPE || e.IsShiftDown() || e.IsControlDown() ||
+       e.IsAltDown() || e.IsAltGrDown()) {
+diff --git a/src/ui/views/controls/prefix_selector.cc b/src/ui/views/controls/prefix_selector.cc
+--- a/src/ui/views/controls/prefix_selector.cc
++++ b/src/ui/views/controls/prefix_selector.cc
+@@ -65,7 +65,13 @@ void PrefixSelector::InsertChar(const ui::KeyEvent& event) {
+ }
+ 
+ ui::TextInputType PrefixSelector::GetTextInputType() const {
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0114): a drop-down list is no text field. OK on it
++  // would open LG's keyboard instead of the list.
++  return ui::TEXT_INPUT_TYPE_NONE;
++#else
+   return ui::TEXT_INPUT_TYPE_TEXT;
++#endif
+ }
+ 
+ ui::TextInputMode PrefixSelector::GetTextInputMode() const {

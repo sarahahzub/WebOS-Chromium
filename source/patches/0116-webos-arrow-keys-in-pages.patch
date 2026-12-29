@@ -1,0 +1,2373 @@
+# why: The remote's arrows reach the links and controls of a page and find a way out of it.
+# - The search walks the page as it is shown, from the scrolling area the selection is in outwards: areas that scroll by
+#   themselves, shadow DOM, check boxes drawn by their label, tabs and menu entries. It scrolls in useful steps, keeps clear
+#   of headers, cookie bars and what a dialog covers, and tries the next one when the page refuses the focus. The selection
+#   has a clear frame on every page.
+# - Fields give the arrows back. In a text field Up goes to the page only inside its suggestions; in menus, lists, tabs and
+#   radio buttons only while there is an entry in that direction; an arrow leaves edited text when the caret can't move
+#   further; one that the page keeps without any effect goes to spatial navigation at the next press. OK opens the calendar
+#   of a date field. Games and players keep their arrows.
+# - Pages with overscroll-behavior or snap points: an arrow with nothing left to scroll is handed on instead of counting as
+#   used, so Up reaches the toolbar.
+diff --git a/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc b/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc
+--- a/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc
++++ b/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc
+@@ -89,6 +89,9 @@
+ #include "third_party/blink/renderer/core/mathml/mathml_element.h"
+ #include "third_party/blink/renderer/core/mathml/mathml_table_cell_element.h"
+ #include "third_party/blink/renderer/core/overscroll/overscroll_area_tracker.h"
++#include "third_party/blink/renderer/core/page/page.h"
++#include "third_party/blink/renderer/core/page/spatial_navigation.h"
++#include "third_party/blink/renderer/core/page/spatial_navigation_controller.h"
+ #include "third_party/blink/renderer/core/style/computed_style.h"
+ #include "third_party/blink/renderer/core/style/computed_style_base_constants.h"
+ #include "third_party/blink/renderer/core/style/computed_style_constants.h"
+@@ -1498,6 +1501,30 @@ void StyleAdjuster::RunUncacheableStyleAdjustment(
+   if (element.HasCustomStyleCallbacks()) {
+     element.AdjustStyle(base::PassKey<StyleAdjuster>(), builder);
+   }
++
++#if defined(OS_WEBOS)
++  // chromium-native (webOS, patch 0116): what the remote's arrows selected has
++  // a clear frame, also on pages that turn the focus ring off. Here and not in
++  // AdjustComputedStyle(), whose result other elements may share.
++  if (element_or_pseudo_element == &element &&
++      (element.IsFocused() || SpatialNavigationController::HasOtherTvFrame()) &&
++      IsSpatialNavigationEnabled(element.GetDocument().GetFrame()) &&
++      element.GetDocument().GetPage()) {
++    const SpatialNavigationController& arrows =
++        element.GetDocument().GetPage()->GetSpatialNavigationController();
++    if (arrows.HasTvFrame(element)) {
++      const StyleColor blue(Color::FromRGB(0x1a, 0x73, 0xe8));
++      const int width =
++          std::max(4, static_cast<int>(4 * builder.EffectiveZoom()));
++      builder.SetOutlineStyleIsAuto(true);
++      builder.SetOutlineStyle(EBorderStyle::kDotted);
++      builder.SetOutlineWidth(width);
++      builder.SetOutlineColor(blue);
++      builder.SetInternalVisitedOutlineColor(blue);
++      builder.SetOutlineOffset(arrows.IsTvFrameInside() ? -width : 0);
++    }
++  }
++#endif
+ }
+ 
+ bool StyleAdjuster::IsCacheCompatible(
+diff --git a/src/third_party/blink/renderer/core/dom/element.cc b/src/third_party/blink/renderer/core/dom/element.cc
+--- a/src/third_party/blink/renderer/core/dom/element.cc
++++ b/src/third_party/blink/renderer/core/dom/element.cc
+@@ -205,6 +205,7 @@
+ #include "third_party/blink/renderer/core/html/forms/html_form_control_element.h"
+ #include "third_party/blink/renderer/core/html/forms/html_form_controls_collection.h"
+ #include "third_party/blink/renderer/core/html/forms/html_input_element.h"
++#include "third_party/blink/renderer/core/html/forms/html_label_element.h"
+ #include "third_party/blink/renderer/core/html/forms/html_options_collection.h"
+ #include "third_party/blink/renderer/core/html/forms/html_select_element.h"
+ #include "third_party/blink/renderer/core/html/forms/html_submit_button_behavior.h"
+@@ -264,6 +265,7 @@
+ #include "third_party/blink/renderer/core/page/scrolling/root_scroller_controller.h"
+ #include "third_party/blink/renderer/core/page/scrolling/sync_scroll_attempt_heuristic.h"
+ #include "third_party/blink/renderer/core/page/spatial_navigation.h"
++#include "third_party/blink/renderer/core/page/spatial_navigation_controller.h"
+ #include "third_party/blink/renderer/core/paint/object_paint_invalidator.h"
+ #include "third_party/blink/renderer/core/paint/paint_layer.h"
+ #include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
+@@ -9080,6 +9082,19 @@ bool Element::SupportsSpatialNavigationFocus() const {
+     return false;
+   }
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0116): the label of a check box or file field that
++  // the page doesn't show at all is the control.
++  if (const auto* label = DynamicTo<HTMLLabelElement>(this)) {
++    const auto* input = DynamicTo<HTMLInputElement>(label->Control());
++    if (input && !input->IsDisabledFormControl() &&
++        (!input->GetLayoutObject() ||
++         input->GetLayoutObject()->Style().Visibility() !=
++             EVisibility::kVisible)) {
++      return true;
++    }
++  }
++#endif
+   return HasSpatialNavigationFocusHeuristics();
+ }
+ 
+@@ -9335,6 +9350,13 @@ FocusgroupFlags Element::NativeArrowKeyAxes() const {
+ // This is used by FrameSelection to denote when the active-state of the page
+ // has changed independent of the focused element changing.
+ void Element::FocusStateChanged() {
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0116): takes the frame off the label.
++  if (!IsFocused() && IsSpatialNavigationEnabled(GetDocument().GetFrame()) &&
++      GetDocument().GetPage()) {
++    GetDocument().GetPage()->GetSpatialNavigationController().FocusLeft(*this);
++  }
++#endif
+   // If we're just changing the window's active state and the focused node has
+   // no layoutObject we can just ignore the state change. A default-styled
+   // <area> is an exception, since its focus ring is painted by the <img> that
+diff --git a/src/third_party/blink/renderer/core/html/forms/date_time_field_element.cc b/src/third_party/blink/renderer/core/html/forms/date_time_field_element.cc
+--- a/src/third_party/blink/renderer/core/html/forms/date_time_field_element.cc
++++ b/src/third_party/blink/renderer/core/html/forms/date_time_field_element.cc
+@@ -35,6 +35,7 @@
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/html/forms/date_time_chooser.h"
+ #include "third_party/blink/renderer/core/html_names.h"
++#include "third_party/blink/renderer/core/page/spatial_navigation.h"
+ #include "third_party/blink/renderer/core/style/computed_style.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/text/platform_locale.h"
+@@ -117,6 +118,15 @@ void DateTimeFieldElement::DefaultKeyboardEventHandler(
+   if (IsFieldOwnerReadOnly())
+     return;
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (webOS, patch 0116): with the remote, Up and Down leave the
++  // field; OK opens the calendar.
++  if (IsSpatialNavigationEnabled(GetDocument().GetFrame()) &&
++      (key == *key_mapper.LineUnder() || key == *key_mapper.LineOver())) {
++    return;
++  }
++#endif
++
+   if (key == *key_mapper.LineUnder()) {
+     if (keyboard_event.altKey()) {
+       return;
+diff --git a/src/third_party/blink/renderer/core/html/forms/multiple_fields_temporal_input_type_view.cc b/src/third_party/blink/renderer/core/html/forms/multiple_fields_temporal_input_type_view.cc
+--- a/src/third_party/blink/renderer/core/html/forms/multiple_fields_temporal_input_type_view.cc
++++ b/src/third_party/blink/renderer/core/html/forms/multiple_fields_temporal_input_type_view.cc
+@@ -52,6 +52,7 @@
+ #include "third_party/blink/renderer/core/layout/layout_theme.h"
+ #include "third_party/blink/renderer/core/page/focus_controller.h"
+ #include "third_party/blink/renderer/core/page/page.h"
++#include "third_party/blink/renderer/core/page/spatial_navigation.h"
+ #include "third_party/blink/renderer/core/style/computed_style.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+@@ -469,6 +470,16 @@ void MultipleFieldsTemporalInputTypeView::HandleKeydownEvent(
+     KeyboardEvent& event) {
+   if (!GetElement().IsFocused())
+     return;
++#if defined(OS_WEBOS)
++  // chromium-native (webOS, patch 0116): OK opens the calendar.
++  if (picker_indicator_is_visible_ && !GetElement().IsReadOnly() &&
++      event.key() == keywords::kCapitalEnter &&
++      IsSpatialNavigationEnabled(GetElement().GetDocument().GetFrame())) {
++    OpenPopupView();
++    event.SetDefaultHandled();
++    return;
++  }
++#endif
+   if (picker_indicator_is_visible_ && !GetElement().IsReadOnly() &&
+       ((event.key() == keywords::kArrowDown && event.altKey()) ||
+        event.key() == "F4" || event.key() == " ")) {
+diff --git a/src/third_party/blink/renderer/core/html/forms/range_input_type.cc b/src/third_party/blink/renderer/core/html/forms/range_input_type.cc
+--- a/src/third_party/blink/renderer/core/html/forms/range_input_type.cc
++++ b/src/third_party/blink/renderer/core/html/forms/range_input_type.cc
+@@ -57,6 +57,7 @@
+ #include "third_party/blink/renderer/core/layout/flex/layout_flexible_box.h"
+ #include "third_party/blink/renderer/core/layout/layout_block.h"
+ #include "third_party/blink/renderer/core/layout/layout_object_inlines.h"
++#include "third_party/blink/renderer/core/page/spatial_navigation.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
+@@ -237,6 +238,14 @@ void RangeInputType::HandleKeydownEvent(KeyboardEvent& event) {
+       &keywords::kArrowDown, &keywords::kArrowLeft);
+   is_up = key == *key_mapper.InlineEnd() || key == *key_mapper.LineOver();
+   is_down = key == *key_mapper.InlineStart() || key == *key_mapper.LineUnder();
++#if defined(OS_WEBOS)
++  // chromium-native (webOS, patch 0116): with the remote, the arrows across the
++  // slider move on to the next element; those along it change the value.
++  if (IsSpatialNavigationEnabled(GetElement().GetDocument().GetFrame()) &&
++      (key == *key_mapper.LineOver() || key == *key_mapper.LineUnder())) {
++    return;
++  }
++#endif
+ 
+   Decimal new_value;
+   if (is_up) {
+diff --git a/src/third_party/blink/renderer/core/html/forms/text_field_input_type.cc b/src/third_party/blink/renderer/core/html/forms/text_field_input_type.cc
+--- a/src/third_party/blink/renderer/core/html/forms/text_field_input_type.cc
++++ b/src/third_party/blink/renderer/core/html/forms/text_field_input_type.cc
+@@ -57,6 +57,7 @@
+ #include "third_party/blink/renderer/core/layout/forms/layout_text_control_single_line.h"
+ #include "third_party/blink/renderer/core/page/chrome_client.h"
+ #include "third_party/blink/renderer/core/page/page.h"
++#include "third_party/blink/renderer/core/page/spatial_navigation.h"
+ #include "third_party/blink/renderer/core/paint/paint_layer.h"
+ #include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+@@ -353,6 +354,13 @@ bool TextFieldInputType::HandleKeydownForFilterableSelect(
+ void TextFieldInputType::HandleKeydownEventForSpinButton(KeyboardEvent& event) {
+   if (GetElement().IsDisabledOrReadOnly())
+     return;
++#if defined(OS_WEBOS)
++  // chromium-native (webOS, patch 0116): with the remote, Up and Down leave a
++  // number field; the number is typed.
++  if (IsSpatialNavigationEnabled(GetElement().GetDocument().GetFrame())) {
++    return;
++  }
++#endif
+   const AtomicString key(event.key());
+   const PhysicalToLogical<const AtomicString*> key_mapper(
+       GetElement().GetComputedStyle()
+diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc b/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
+--- a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
++++ b/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
+@@ -4,7 +4,9 @@
+ 
+ #include "third_party/blink/renderer/core/input/keyboard_event_manager.h"
+ 
++#include <cstdlib>
+ #include <memory>
++#include <string_view>
+ 
+ #include "base/auto_reset.h"
+ #include "base/notreached.h"
+@@ -14,30 +16,50 @@
+ #include "third_party/blink/public/mojom/input/focus_type.mojom-blink.h"
+ #include "third_party/blink/public/mojom/manifest/display_mode.mojom-blink.h"
+ #include "third_party/blink/public/platform/platform.h"
++#include "third_party/blink/public/platform/task_type.h"
++#include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/dom/element.h"
++#include "third_party/blink/renderer/core/dom/element_traversal.h"
+ #include "third_party/blink/renderer/core/dom/events/simulated_click_options.h"
+ #include "third_party/blink/renderer/core/dom/focus_params.h"
+ #include "third_party/blink/renderer/core/editing/editing_utilities.h"
+ #include "third_party/blink/renderer/core/editing/editor.h"
++#include "third_party/blink/renderer/core/editing/frame_selection.h"
++#include "third_party/blink/renderer/core/editing/selection_template.h"
+ #include "third_party/blink/renderer/core/events/keyboard_event.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/frame/local_frame_view.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
++#include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
++#include "third_party/blink/renderer/core/html/forms/html_button_element.h"
++#include "third_party/blink/renderer/core/html/forms/html_form_control_element.h"
+ #include "third_party/blink/renderer/core/html/forms/html_input_element.h"
++#include "third_party/blink/renderer/core/html/forms/text_control_element.h"
++#include "third_party/blink/renderer/core/html/forms/text_control_inner_elements.h"
++#include "third_party/blink/renderer/core/html/html_body_element.h"
+ #include "third_party/blink/renderer/core/html/html_dialog_element.h"
++#include "third_party/blink/renderer/core/html/html_html_element.h"
++#include "third_party/blink/renderer/core/html/media/html_video_element.h"
++#include "third_party/blink/renderer/core/html_names.h"
+ #include "third_party/blink/renderer/core/input/event_handling_util.h"
+ #include "third_party/blink/renderer/core/input/input_device_capabilities.h"
+ #include "third_party/blink/renderer/core/input/keyboard_shortcut_recorder.h"
+ #include "third_party/blink/renderer/core/input/scroll_manager.h"
+ #include "third_party/blink/renderer/core/keywords.h"
++#include "third_party/blink/renderer/core/layout/layout_box.h"
++#include "third_party/blink/renderer/core/layout/layout_object.h"
+ #include "third_party/blink/renderer/core/page/focus_controller.h"
+ #include "third_party/blink/renderer/core/page/focusgroup_controller.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+ #include "third_party/blink/renderer/core/page/spatial_navigation.h"
+ #include "third_party/blink/renderer/core/page/spatial_navigation_controller.h"
++#include "third_party/blink/renderer/core/scroll/scrollable_area.h"
++#include "third_party/blink/renderer/platform/heap/persistent.h"
+ #include "third_party/blink/renderer/platform/keyboard_codes.h"
+ #include "third_party/blink/renderer/platform/widget/frame_widget.h"
+ #include "third_party/blink/renderer/platform/windows_keyboard_codes.h"
++#include "third_party/blink/renderer/platform/wtf/functional.h"
+ #include "ui/events/keycodes/dom/keycode_converter.h"
+ 
+ #if BUILDFLAG(IS_NEVA_APPRUNTIME)
+@@ -231,6 +253,400 @@ bool KeyboardEventManager::HandleAccessKey(const WebKeyboardEvent& evt) {
+   return true;
+ }
+ 
++#if defined(OS_WEBOS)
++// chromium-native (patch 0116): the remote only has arrows, and many pages keep
++// them: a search field moves through its suggestions, a menu swallows Up at its
++// first entry, a script stops every arrow. The selection could then never
++// leave. These rules decide when an arrow is no longer the page's. Spatial
++// navigation gets it then, and if there is nothing in that direction, the
++// browser (patch 0017).
++//  1. Text field: Up belongs to the page only while it takes back a Down that
++//     the page used, that is, inside the suggestions. An arrow that the page
++//     kept without changing anything leaves too.
++//  2. Menu, list, tabs, radio buttons: while there is another entry in that
++//     direction. Slider: only along it. Button of a closed menu: never.
++//  3. Another control: once the page kept an arrow without effect, the next
++//     press leaves; three presses where the page changes all the time by
++//     itself. After two such controls that arrow leaves on every link and
++//     button of the page.
++//  4. Nothing selected: only when the page kept the arrow and nothing changed.
++//     Players, canvases and games that use the arrows keep them.
++namespace {
++
++struct TvState {
++  // Changes with every change of the page, also those that have nothing to do
++  // with the key.
++  uint64_t dom = 0;
++  uint64_t style = 0;
++  // What an arrow does to a control.
++  String value;
++  AtomicString active;
++  AtomicString expanded;
++  AtomicString now;
++  AtomicString checked;
++  gfx::Rect box;
++  ScrollOffset scroll;
++
++  bool operator==(const TvState&) const = default;
++  bool SameEffect(const TvState& o) const {
++    return value == o.value && active == o.active && expanded == o.expanded &&
++           now == o.now && checked == o.checked && box == o.box &&
++           scroll == o.scroll;
++  }
++};
++
++class TvArrows final : public GarbageCollected<TvArrows> {
++ public:
++  static TvArrows& Get() {
++    DEFINE_STATIC_LOCAL(Persistent<TvArrows>, arrows,
++                        (MakeGarbageCollected<TvArrows>()));
++    return *arrows;
++  }
++
++  void Trace(Visitor* visitor) const {
++    visitor->Trace(element_);
++    visitor->Trace(document_);
++  }
++
++  static bool IsArrow(const WebKeyboardEvent& event) {
++    return event.windows_key_code >= VKEY_LEFT &&
++           event.windows_key_code <= VKEY_DOWN &&
++           !(event.GetModifiers() & WebInputEvent::kKeyModifiers);
++  }
++
++  // Before a key goes to the page: true if this arrow is not the page's.
++  bool SkipsPage(LocalFrame& frame, Node* node, const WebKeyboardEvent& event) {
++    auto* element = DynamicTo<Element>(node);
++    if (!element || element != element_) {
++      element_ = element;
++      downs_ = 0;
++      Forget();
++    }
++    if (!element || !IsArrow(event)) {
++      downs_ = 0;
++      Forget();
++      return false;
++    }
++    if (document_ != &element->GetDocument()) {
++      document_ = &element->GetDocument();
++      for (int& count : useless_) {
++        count = 0;
++      }
++    }
++    const int key = event.windows_key_code;
++    if (key != key_) {
++      Forget();
++      key_ = key;
++    }
++    if (leaves_) {
++      return true;
++    }
++    const TvState now = Take(*element);
++    Judge(now, base::TimeTicks::Now() - sent_);
++    ++serial_;
++
++    if (ToTextControlOrNull(element)) {
++      if (key == VKEY_UP && downs_ <= 0 &&
++          IsAtTopOfTextField(frame, *element)) {
++        return true;
++      }
++      // Down is for suggestions. Without any it changes nothing at all.
++      leaves_ = idle_ || without_effect_ >= 25;
++    } else if (IsA<HTMLBodyElement>(*element) ||
++               IsA<HTMLHtmlElement>(*element)) {
++      leaves_ = idle_ && !HasStage(*document_);
++    } else if (IsRootEditableElement(*element)) {
++      if (key == VKEY_UP && downs_ <= 0 && IsAtTopOfEditor(frame, *element)) {
++        return true;
++      }
++    } else if (IsVisibleControl(*element)) {
++      const bool plain = !HasPopup(*element);
++      leaves_ = LeavesGroup(*element, key) || idle_ ||
++                without_effect_ >= (restless_ && plain ? 3 : 25) ||
++                (plain && useless_[key - VKEY_LEFT] >= 2);
++    }
++    before_ = now;
++    return leaves_;
++  }
++
++  // After the page had it. `kept`: a script called preventDefault().
++  void Sent(const WebKeyboardEvent& event, bool kept) {
++    if (!element_ || !IsArrow(event) || !kept) {
++      return;
++    }
++    const int key = event.windows_key_code;
++    if (key == VKEY_DOWN) {
++      ++downs_;
++    } else if (key == VKEY_UP) {
++      --downs_;
++    }
++    kept_ = true;
++    sent_ = base::TimeTicks::Now();
++    element_->GetDocument()
++        .GetTaskRunner(TaskType::kInternalUserInteraction)
++        ->PostDelayedTask(FROM_HERE,
++                          blink::BindOnce(&TvArrows::Check,
++                                          WrapWeakPersistent(this), serial_),
++                          base::Milliseconds(150));
++  }
++
++ private:
++  void Forget() {
++    ++serial_;
++    key_ = 0;
++    kept_ = false;
++    leaves_ = false;
++    idle_ = false;
++    without_effect_ = 0;
++  }
++
++  void Check(int serial) {
++    if (serial == serial_ && element_ && element_->isConnected()) {
++      const TvState now = Take(*element_);
++      Judge(now, base::Milliseconds(150));
++      after_ = now;
++      has_after_ = true;
++    }
++  }
++
++  // What the last arrow the page kept has done.
++  void Judge(const TvState& now, base::TimeDelta passed) {
++    if (!kept_) {
++      if (has_after_) {
++        // Changes without any key in between.
++        restless_ = now.dom != after_.dom || now.style != after_.style;
++        has_after_ = false;
++      }
++      return;
++    }
++    if (passed < base::Milliseconds(60)) {
++      return;
++    }
++    kept_ = false;
++    if (now == before_) {
++      idle_ = true;
++      if (!IsA<HTMLBodyElement>(*element_) && !HasPopup(*element_)) {
++        ++useless_[key_ - VKEY_LEFT];
++      }
++    } else if (now.SameEffect(before_)) {
++      ++without_effect_;
++    } else {
++      without_effect_ = 0;
++    }
++  }
++
++  static TvState Take(Element& element) {
++    TvState state;
++    Document& document = element.GetDocument();
++    state.dom = document.DomTreeVersion();
++    state.style = document.StyleVersion();
++    if (auto* control = ToTextControlOrNull(&element)) {
++      state.value = control->Value();
++    }
++    state.active =
++        element.FastGetAttribute(html_names::kAriaActivedescendantAttr);
++    state.expanded = element.FastGetAttribute(html_names::kAriaExpandedAttr);
++    state.now = element.FastGetAttribute(html_names::kAriaValuenowAttr);
++    state.checked = element.FastGetAttribute(html_names::kAriaCheckedAttr);
++    if (const LayoutObject* layout = element.GetLayoutObject()) {
++      state.box = layout->AbsoluteBoundingBoxRect();
++    }
++    if (LocalFrameView* view = document.View();
++        view && view->GetScrollableArea()) {
++      state.scroll = view->GetScrollableArea()->GetScrollOffset();
++    }
++    return state;
++  }
++
++  // A text field with the caret on its first line, unless its suggestions are
++  // above it.
++  static bool IsAtTopOfTextField(LocalFrame& frame, Element& element) {
++    auto* control = ToTextControlOrNull(&element);
++    if (!control || !control->GetLayoutObject()) {
++      return false;
++    }
++    if (!IsA<HTMLInputElement>(element)) {
++      const Element* inner = control->InnerEditorElement();
++      gfx::Rect anchor, focus;
++      if (!inner || !frame.Selection().ComputeAbsoluteBounds(anchor, focus) ||
++          !inner->GetLayoutObject() ||
++          focus.CenterPoint().y() >
++              inner->GetLayoutObject()->AbsoluteBoundingBoxRect().y() +
++                  inner->ComputedStyleRef().ComputedLineHeight()) {
++        return false;
++      }
++    }
++    const AtomicString& ids =
++        element.FastGetAttribute(html_names::kAriaControlsAttr);
++    if (!ids.empty()) {
++      const Element* list = element.GetTreeScope().getElementById(ids);
++      const LayoutObject* layout = list ? list->GetLayoutObject() : nullptr;
++      if (layout) {
++        const gfx::Rect box = layout->AbsoluteBoundingBoxRect();
++        if (box.height() > 0 &&
++            box.CenterPoint().y() <
++                element.GetLayoutObject()->AbsoluteBoundingBoxRect().y()) {
++          return false;
++        }
++      }
++    }
++    return true;
++  }
++
++  // The same for text that is edited in place.
++  static bool IsAtTopOfEditor(LocalFrame& frame, Element& element) {
++    const auto* box = DynamicTo<LayoutBox>(element.GetLayoutObject());
++    gfx::Rect anchor, focus;
++    if (!box || !frame.Selection().ComputeAbsoluteBounds(anchor, focus)) {
++      return true;
++    }
++    return focus.CenterPoint().y() <=
++           box->AbsoluteBoundingBoxRect().y() +
++               box->PhysicalContentBoxRect().Y().ToFloat() +
++               element.ComputedStyleRef().ComputedLineHeight();
++  }
++
++  static bool IsVisibleControl(Element& element) {
++    if (!element.IsLink() && !IsA<HTMLFormControlElement>(element) &&
++        !element.FastHasAttribute(html_names::kRoleAttr)) {
++      return false;
++    }
++    const FocusCandidate candidate(&element, SpatialNavigationDirection::kUp);
++    return !candidate.IsNull() && IsUnobscured(candidate);
++  }
++
++  // Something the arrows may move in while the focus stays on the element.
++  static bool HasPopup(const Element& element) {
++    return element.FastHasAttribute(html_names::kAriaHaspopupAttr) ||
++           element.FastHasAttribute(html_names::kAriaExpandedAttr) ||
++           element.FastHasAttribute(html_names::kAriaControlsAttr) ||
++           element.FastHasAttribute(html_names::kAriaOwnsAttr) ||
++           element.FastHasAttribute(html_names::kAriaActivedescendantAttr);
++  }
++
++  // A large picture the page draws itself, or a video.
++  static bool HasStage(Document& document) {
++    const LocalFrameView* view = document.View();
++    if (!view) {
++      return true;
++    }
++    const auto area = [](const gfx::Size& size) {
++      return static_cast<float>(size.width()) * size.height();
++    };
++    const float quarter = area(view->Size()) / 4;
++    for (Element& element : ElementTraversal::DescendantsOf(document)) {
++      if ((IsA<HTMLCanvasElement>(element) || IsA<HTMLVideoElement>(element)) &&
++          element.GetLayoutObject() &&
++          area(element.GetLayoutObject()->AbsoluteBoundingBoxRect().size()) >
++              quarter) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Which kind of group an entry belongs to.
++  static const char* GroupOf(const AtomicString& role) {
++    if (role == "tab") {
++      return "tablist";
++    }
++    if (role == "radio") {
++      return "radiogroup";
++    }
++    if (role == "option") {
++      return "listbox";
++    }
++    if (role == "menuitem" || role == "menuitemcheckbox" ||
++        role == "menuitemradio") {
++      return "menu";
++    }
++    if (role == "treeitem") {
++      return "tree";
++    }
++    return nullptr;
++  }
++
++  static bool LeavesGroup(Element& element, int key) {
++    const AtomicString& role = element.FastGetAttribute(html_names::kRoleAttr);
++    const bool upright = key == VKEY_UP || key == VKEY_DOWN;
++    const AtomicString& expanded =
++        element.FastGetAttribute(html_names::kAriaExpandedAttr);
++    if (role == "slider" && !IsA<HTMLInputElement>(element)) {
++      return upright != (element.FastGetAttribute(
++                             html_names::kAriaOrientationAttr) == "vertical");
++    }
++    const char* group = GroupOf(role);
++    if (!group) {
++      return (IsA<HTMLButtonElement>(element) || role == "button" ||
++              role == "combobox") &&
++             expanded == "false";
++    }
++    const bool is_menu = role.starts_with("menuitem");
++    if ((is_menu || role == "treeitem") && !upright) {
++      return false;  // opens and closes what is below the entry
++    }
++    if (key == VKEY_DOWN && !expanded.IsNull() && is_menu) {
++      return false;
++    }
++    Element* around = element.ParentOrShadowHostElement();
++    while (around) {
++      const AtomicString& name =
++          around->FastGetAttribute(html_names::kRoleAttr);
++      if (name == group || (is_menu && name == "menubar")) {
++        break;
++      }
++      around = around->ParentOrShadowHostElement();
++    }
++    if (!around || !element.GetLayoutObject()) {
++      return false;
++    }
++    const gfx::Rect from = element.GetLayoutObject()->AbsoluteBoundingBoxRect();
++    for (Element& other : ElementTraversal::DescendantsOf(*around)) {
++      const AtomicString& other_role =
++          other.FastGetAttribute(html_names::kRoleAttr);
++      const char* other_group =
++          other_role.IsNull() ? nullptr : GroupOf(other_role);
++      if (&other == &element || !other.GetLayoutObject() || !other_group ||
++          std::string_view(other_group) != group) {
++        continue;
++      }
++      const gfx::Rect to = other.GetLayoutObject()->AbsoluteBoundingBoxRect();
++      const gfx::Point a = from.CenterPoint(), b = to.CenterPoint();
++      if (to.IsEmpty()) {
++        continue;
++      }
++      if ((key == VKEY_UP && b.y() < from.y()) ||
++          (key == VKEY_DOWN && b.y() > from.bottom()) ||
++          (key == VKEY_LEFT && b.x() < from.x() &&
++           std::abs(a.y() - b.y()) < from.height()) ||
++          (key == VKEY_RIGHT && b.x() > from.right() &&
++           std::abs(a.y() - b.y()) < from.height())) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  WeakMember<Element> element_;
++  WeakMember<Document> document_;
++  TvState before_;  // when the last arrow went to the page
++  TvState after_;   // a moment later
++  base::TimeTicks sent_;
++  int useless_[4] = {};  // controls of the page on which an arrow was kept idly
++  int downs_ = 0;        // Downs the page used in this element, minus Ups
++  int without_effect_ = 0;
++  int key_ = 0;
++  int serial_ = 0;
++  bool has_after_ = false;
++  bool restless_ = false;  // the page changes without any key
++  bool kept_ = false;
++  bool idle_ = false;
++  bool leaves_ = false;
++};
++
++}  // namespace
++#endif
++
+ WebInputEventResult KeyboardEventManager::KeyEvent(
+     const WebKeyboardEvent& initial_key_event) {
+   base::AutoReset<bool> is_handling_key_event(&is_handling_key_event_, true);
+@@ -394,8 +810,28 @@ WebInputEventResult KeyboardEventManager::KeyEvent(
+         node->UpdateHadKeyboardEvent(*event);
+       }
+ 
+-      if (dispatch_result = node->DispatchEvent(*event);
+-          dispatch_result != DispatchEventResult::kNotCanceled) {
++#if defined(OS_WEBOS)
++      // chromium-native (patch 0116): see TvArrows.
++      const bool tv_arrows = IsSpatialNavigationEnabled(frame_) &&
++                             !frame_->GetDocument()->InDesignMode();
++      if (tv_arrows && TvArrows::Get().SkipsPage(*frame_, node, web_event)) {
++        return frame_->GetPage()
++                       ->GetSpatialNavigationController()
++                       .HandleArrowKeyboardEvent(event)
++                   ? WebInputEventResult::kHandledSystem
++                   : WebInputEventResult::kNotHandled;
++      }
++#endif
++
++      dispatch_result = node->DispatchEvent(*event);
++#if defined(OS_WEBOS)
++      if (tv_arrows) {
++        TvArrows::Get().Sent(
++            web_event,
++            dispatch_result == DispatchEventResult::kCanceledByEventHandler);
++      }
++#endif
++      if (dispatch_result != DispatchEventResult::kNotCanceled) {
+         break;
+       }
+ 
+@@ -477,7 +913,28 @@ void KeyboardEventManager::DefaultKeyboardEventHandler(
+       }
+     }
+ 
++#if defined(OS_WEBOS)
++    // chromium-native (webOS, patch 0116): an arrow that doesn't move the caret
++    // any further leaves the text.
++    if (IsSpatialNavigationEnabled(frame_) && event->KeyEvent() &&
++        TvArrows::IsArrow(*event->KeyEvent())) {
++      const Element* const text = frame_->GetDocument()->FocusedElement();
++      const SelectionInDomTree caret =
++          frame_->Selection().GetSelectionInDomTree();
++      frame_->GetEditor().HandleKeyboardEvent(event);
++      if (event->DefaultHandled() && text &&
++          text == frame_->GetDocument()->FocusedElement() &&
++          caret == frame_->Selection().GetSelectionInDomTree()) {
++        frame_->GetPage()
++            ->GetSpatialNavigationController()
++            .HandleArrowKeyboardEvent(event);
++      }
++    } else {
++      frame_->GetEditor().HandleKeyboardEvent(event);
++    }
++#else
+     frame_->GetEditor().HandleKeyboardEvent(event);
++#endif
+     if (event->DefaultHandled())
+       return;
+ 
+diff --git a/src/third_party/blink/renderer/core/input/scroll_manager.cc b/src/third_party/blink/renderer/core/input/scroll_manager.cc
+--- a/src/third_party/blink/renderer/core/input/scroll_manager.cc
++++ b/src/third_party/blink/renderer/core/input/scroll_manager.cc
+@@ -20,6 +20,7 @@
+ #include "third_party/blink/renderer/core/layout/layout_view.h"
+ #include "third_party/blink/renderer/core/page/autoscroll_controller.h"
+ #include "third_party/blink/renderer/core/page/page.h"
++#include "third_party/blink/renderer/core/page/spatial_navigation.h"
+ #include "third_party/blink/renderer/core/paint/paint_layer.h"
+ #include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
+ #include "third_party/blink/renderer/core/scroll/scroll_types.h"
+@@ -232,6 +233,24 @@ LogicalScrollResult ScrollManager::LogicalScroll(
+     ScrollableArea* scrollable_area = ScrollableArea::GetForScrolling(box);
+     DCHECK(scrollable_area);
+ 
++#if defined(OS_WEBOS)
++    // chromium-native (webOS, patch 0116): nothing left to scroll in this
++    // direction. Snap points would call the key used all the same.
++    if (scrolling_via_key && IsSpatialNavigationEnabled(frame_) &&
++        granularity == ui::ScrollGranularity::kScrollByLine) {
++      const ScrollOffset now = scrollable_area->GetScrollOffset();
++      const ScrollOffset least = scrollable_area->MinimumScrollOffset();
++      const ScrollOffset most = scrollable_area->MaximumScrollOffset();
++      using Direction = mojom::blink::ScrollDirectionPhysical;
++      if ((physical_direction == Direction::kUp && now.y() <= least.y()) ||
++          (physical_direction == Direction::kDown && now.y() >= most.y()) ||
++          (physical_direction == Direction::kLeft && now.x() <= least.x()) ||
++          (physical_direction == Direction::kRight && now.x() >= most.x())) {
++        continue;
++      }
++    }
++#endif
++
+     cc::ScrollSourceType source_type = cc::ScrollSourceType::kNone;
+     // Pressing the arrow key is considered as a scroll with intended direction
+     // only. Pressing the PgUp/PgDn key is considered as a scroll with intended
+@@ -325,6 +344,15 @@ bool ScrollManager::BubblingScroll(mojom::blink::ScrollDirection direction,
+   LogicalScrollResult result =
+       LogicalScroll(direction, granularity, starting_node, mouse_press_node,
+                     scrolling_via_key);
++#if defined(OS_WEBOS)
++  // chromium-native (webOS, patch 0116): the page keeps a scroll to itself
++  // (overscroll-behavior), but there was nothing left to scroll. The key had no
++  // effect, so it is not used up: Up goes on to the browser's toolbar.
++  if (result == LogicalScrollResult::kContained && scrolling_via_key &&
++      IsSpatialNavigationEnabled(frame_)) {
++    return false;
++  }
++#endif
+   if (result != LogicalScrollResult::kBubbled) {
+     return true;
+   }
+diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_controller.cc b/src/third_party/blink/renderer/core/page/spatial_navigation_controller.cc
+--- a/src/third_party/blink/renderer/core/page/spatial_navigation_controller.cc
++++ b/src/third_party/blink/renderer/core/page/spatial_navigation_controller.cc
+@@ -4,39 +4,71 @@
+ 
+ #include "third_party/blink/renderer/core/page/spatial_navigation_controller.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <optional>
++#include <utility>
++
+ #include "third_party/blink/public/mojom/input/focus_type.mojom-blink.h"
+ #include "third_party/blink/public/mojom/scroll/scroll_into_view_params.mojom-blink.h"
+ #include "third_party/blink/renderer/core/css/style_change_reason.h"
++#include "third_party/blink/renderer/core/display_lock/display_lock_context.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/dom/element.h"
+ #include "third_party/blink/renderer/core/dom/element_traversal.h"
+ #include "third_party/blink/renderer/core/dom/events/simulated_click_options.h"
++#include "third_party/blink/renderer/core/dom/flat_tree_traversal.h"
+ #include "third_party/blink/renderer/core/dom/focus_params.h"
+ #include "third_party/blink/renderer/core/dom/node.h"
++#include "third_party/blink/renderer/core/dom/shadow_root.h"
+ #include "third_party/blink/renderer/core/editing/editing_utilities.h"
+ #include "third_party/blink/renderer/core/editing/frame_selection.h"
++#include "third_party/blink/renderer/core/event_type_names.h"
+ #include "third_party/blink/renderer/core/events/keyboard_event.h"
+ #include "third_party/blink/renderer/core/events/web_input_event_conversion.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/frame/local_frame_view.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/frame/visual_viewport.h"
++#include "third_party/blink/renderer/core/html/forms/html_button_element.h"
+ #include "third_party/blink/renderer/core/html/forms/html_form_control_element.h"
+ #include "third_party/blink/renderer/core/html/forms/html_form_element.h"
++#include "third_party/blink/renderer/core/html/forms/html_input_element.h"
++#include "third_party/blink/renderer/core/html/forms/html_label_element.h"
++#include "third_party/blink/renderer/core/html/forms/html_select_element.h"
++#include "third_party/blink/renderer/core/html/forms/html_text_area_element.h"
+ #include "third_party/blink/renderer/core/html/html_area_element.h"
+ #include "third_party/blink/renderer/core/html/html_body_element.h"
+ #include "third_party/blink/renderer/core/html/html_frame_owner_element.h"
+ #include "third_party/blink/renderer/core/html/html_html_element.h"
+ #include "third_party/blink/renderer/core/html/html_image_element.h"
++#include "third_party/blink/renderer/core/html/html_map_element.h"
++#include "third_party/blink/renderer/core/html/html_summary_element.h"
++#include "third_party/blink/renderer/core/html/media/html_media_element.h"
+ #include "third_party/blink/renderer/core/html/media/html_video_element.h"
++#include "third_party/blink/renderer/core/html_names.h"
+ #include "third_party/blink/renderer/core/input/event_handler.h"
++#include "third_party/blink/renderer/core/input_type_names.h"
+ #include "third_party/blink/renderer/core/layout/hit_test_location.h"
+ #include "third_party/blink/renderer/core/layout/hit_test_result.h"
++#include "third_party/blink/renderer/core/layout/layout_block.h"
++#include "third_party/blink/renderer/core/layout/layout_box.h"
+ #include "third_party/blink/renderer/core/layout/layout_object.h"
++#include "third_party/blink/renderer/core/layout/layout_view.h"
++#include "third_party/blink/renderer/core/layout/map_coordinates_flags.h"
+ #include "third_party/blink/renderer/core/page/focus_controller.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+ #include "third_party/blink/renderer/core/page/spatial_navigation.h"
++#include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
+ #include "third_party/blink/renderer/core/scroll/scroll_into_view_util.h"
++#include "third_party/blink/renderer/core/scroll/scrollable_area.h"
++#include "third_party/blink/renderer/core/style/computed_style.h"
++#include "third_party/blink/renderer/core/svg/svg_use_element.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
++#include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ 
+ namespace blink {
+ 
+@@ -164,6 +196,898 @@ static void ConsiderForBestCandidate(SpatialNavigationDirection direction,
+ 
+ }  // namespace
+ 
++#if defined(OS_WEBOS)
++// chromium-native (patch 0116): the search behind the remote's arrows. The
++// search above looks at the document tree only, not into areas that scroll by
++// themselves, and gives up at the first element that doesn't take the focus. On
++// a TV there is no Tab key and often no pointer. This one
++//  - walks the tree as it is shown: shadow roots, slots, video controls, frames
++//    and every scrolling area,
++//  - also takes check boxes drawn by their label, tabs and menu entries with
++//    tabindex=-1 and boxes with a click handler, but not the boxes around them,
++//  - searches from the inside out: the scrolling area of the selection, the one
++//    around it, the page. In each: what is visible in that direction or a short
++//    way beyond the edge, else the area scrolls by a step,
++//  - skips bars that stay in place (headers, cookie notices), and doesn't
++//  scroll
++//    what a dialog covers,
++//  - tries the next candidate when a page refuses the focus.
++namespace {
++
++using Arrow = SpatialNavigationDirection;
++
++bool IsVertical(Arrow arrow) {
++  return arrow == Arrow::kUp || arrow == Arrow::kDown;
++}
++
++bool IsForward(Arrow arrow) {
++  return arrow == Arrow::kDown || arrow == Arrow::kRight;
++}
++
++enum class TvKind {
++  kNone,
++  kClickable,  // only a click handler or a hand pointer says that it is one
++  kQuiet,      // tabindex=-1
++  kControl,
++  kScroller,
++};
++
++class TvItem final : public GarbageCollected<TvItem> {
++ public:
++  void Trace(Visitor* visitor) const {
++    visitor->Trace(focus);
++    visitor->Trace(box);
++    visitor->Trace(layout);
++  }
++
++  Member<Element> focus;  // gets the focus
++  Member<Element> box;    // shows where it is: the same, or its label
++  Member<const LayoutObject> layout;  // of `box`
++  TvKind kind = TvKind::kNone;
++  bool dropped = false;
++  bool hand = false;              // has the hand pointer
++  bool see_through = false;       // an invisible control on top of a drawn one
++  wtf_size_t parent = kNotFound;  // the item around it
++  wtf_size_t first = kNotFound;   // the first and last item inside
++  wtf_size_t last = kNotFound;
++  int inside = 0;
++  int seen_inside = 0;
++  int links_inside = 0;
++  float cover = 0;     // how much of it the largest item inside covers
++  PhysicalRect whole;  // in the window, also where that is outside
++  PhysicalRect place;  // the line of it the arrow arrives at
++  PhysicalRect seen;   // the visible part of `whole`
++};
++
++float AreaOf(const PhysicalRect& rect) {
++  return rect.Width().ToFloat() * rect.Height().ToFloat();
++}
++
++PhysicalRect OwnBox(const LayoutObject& object) {
++  return PhysicalRect::EnclosingRect(
++      object.LocalBoundingBoxRectForAccessibility());
++}
++
++PhysicalRect InWindow(const LayoutObject& object, const PhysicalRect& rect) {
++  return object.LocalToAncestorRect(
++      rect, nullptr,
++      MapCoordinatesFlags{MapCoordinatesMode::kTraverseDocumentBoundaries});
++}
++
++PhysicalRect VisiblePart(const LayoutObject& object,
++                         const PhysicalRect& window) {
++  PhysicalRect rect = OwnBox(object);
++  if (!object.MapToVisualRectInAncestorSpace(nullptr, rect)) {
++    return PhysicalRect();
++  }
++  return Intersection(rect, window);
++}
++
++// The first or last line of a link that goes over several.
++PhysicalRect LineOf(const LayoutObject& object,
++                    const PhysicalRect& whole,
++                    bool first) {
++  if (!object.IsNonAtomicInline()) {
++    return whole;
++  }
++  Vector<gfx::QuadF> quads;
++  object.AbsoluteQuads(
++      quads,
++      MapCoordinatesFlags{MapCoordinatesMode::kTraverseDocumentBoundaries});
++  if (quads.size() < 2) {
++    return whole;
++  }
++  const PhysicalRect line = PhysicalRect::EnclosingRect(
++      (first ? quads.front() : quads.back()).BoundingBox());
++  return line.IsEmpty() ? whole : line;
++}
++
++// The area `object` scrolls with: a box, the page or null for what is fixed to
++// the window. Goes on through frames.
++LayoutBox* ScrollerAround(const LayoutObject& object) {
++  const LayoutObject* at = &object;
++  while (at) {
++    if (IsA<LayoutView>(at)) {
++      const HTMLFrameOwnerElement* owner = at->GetDocument().LocalOwner();
++      at = owner ? owner->GetLayoutObject() : nullptr;
++      if (!at) {
++        return nullptr;
++      }
++    }
++    LayoutObject* container = at->Container();
++    if (at->IsFixedPositioned() && IsA<LayoutView>(container)) {
++      return nullptr;
++    }
++    if (auto* box = DynamicTo<LayoutBox>(container);
++        box && (IsA<LayoutView>(box) || box->HasScrollableOverflowX() ||
++                box->HasScrollableOverflowY())) {
++      return box;
++    }
++    at = container;
++  }
++  return nullptr;
++}
++
++bool IsIn(const LayoutObject* object, const LayoutBox& area) {
++  while (object) {
++    if (object == &area || object->IsDescendantOf(&area)) {
++      return true;
++    }
++    if (&object->GetDocument() == &area.GetDocument()) {
++      return false;
++    }
++    const HTMLFrameOwnerElement* owner = object->GetDocument().LocalOwner();
++    object = owner ? owner->GetLayoutObject() : nullptr;
++  }
++  return false;
++}
++
++ScrollableArea* ScrollingOf(const LayoutBox& area) {
++  if (IsA<LayoutView>(area)) {
++    LocalFrameView* view = area.GetDocument().View();
++    return view ? view->GetScrollableArea() : nullptr;
++  }
++  return area.GetScrollableArea();
++}
++
++PhysicalRect WindowOf(const LayoutBox& area, const PhysicalRect& window) {
++  PhysicalRect rect;
++  if (IsA<LayoutView>(area)) {
++    const LocalFrameView* view = area.GetDocument().View();
++    if (!view) {
++      return rect;
++    }
++    rect = view->ConvertToRootFrame(
++        PhysicalRect(gfx::Rect(gfx::Point(), view->Size())));
++  } else {
++    rect = InWindow(area, area.PhysicalPaddingBoxRect());
++  }
++  return Intersection(rect, window);
++}
++
++// How far the area can still scroll in that direction.
++float RoomIn(const LayoutBox& area, Arrow arrow) {
++  const Node* node = area.GetNode();
++  ScrollableArea* scrolling = ScrollingOf(area);
++  if (!node || !scrolling || !CanScrollInDirection(node, arrow)) {
++    return 0;
++  }
++  const ScrollOffset now = scrolling->GetScrollOffset();
++  const ScrollOffset least = scrolling->MinimumScrollOffset();
++  const ScrollOffset most = scrolling->MaximumScrollOffset();
++  switch (arrow) {
++    case Arrow::kUp:
++      return now.y() - least.y();
++    case Arrow::kDown:
++      return most.y() - now.y();
++    case Arrow::kLeft:
++      return now.x() - least.x();
++    case Arrow::kRight:
++      return most.x() - now.x();
++    default:
++      return 0;
++  }
++}
++
++// What stays in place while the page scrolls: fixed, or sticky and stuck.
++struct TvLayer {
++  STACK_ALLOCATED();
++
++ public:
++  const LayoutObject* object = nullptr;
++  bool is_sticky = false;
++  bool is_bar = false;  // a header, a cookie notice; not a dialog, a side menu
++  PhysicalRect rect;
++  PhysicalOffset moved;  // how far a sticky one is from its place in the text
++};
++
++TvLayer LayerOf(const LayoutObject* object,
++                const PhysicalRect& window,
++                const LayoutBox* within = nullptr) {
++  TvLayer layer;
++  for (; object && object != within; object = object->Container()) {
++    if (IsA<LayoutView>(object)) {
++      const HTMLFrameOwnerElement* owner = object->GetDocument().LocalOwner();
++      object = owner ? owner->GetLayoutObject() : nullptr;
++      if (!object || object == within) {
++        break;
++      }
++    }
++    const auto* box = DynamicTo<LayoutBoxModelObject>(object);
++    if (box && (box->IsFixedPositioned() ||
++                (box->IsStickyPositioned() &&
++                 box->StickyPositionOffset() != PhysicalOffset()))) {
++      layer.object = box;
++      if (box->IsStickyPositioned()) {
++        layer.is_sticky = true;
++        layer.moved = box->StickyPositionOffset();
++      }
++      layer.rect = InWindow(*box, OwnBox(*box));
++      layer.is_bar =
++          Intersection(layer.rect, window).Height() < window.Height() * 0.45f;
++      return layer;
++    }
++  }
++  return layer;
++}
++
++Node* TopNodeAt(Page& page, const PhysicalOffset& point) {
++  auto* frame = DynamicTo<LocalFrame>(page.MainFrame());
++  if (!frame) {
++    return nullptr;
++  }
++  const HitTestLocation location(point);
++  const HitTestResult result = frame->GetEventHandler().HitTestResultAtLocation(
++      location, HitTestRequest::kReadOnly |
++                    HitTestRequest::kIgnoreZeroOpacityObjects |
++                    HitTestRequest::kAllowChildFrameContent);
++  return result.InnerNode();
++}
++
++// False when something covers the area, such as a dialog: nothing happens
++// behind it then.
++bool IsOpen(Page& page,
++            const LayoutBox& area,
++            const PhysicalRect& box,
++            const PhysicalRect& window) {
++  for (float y : {0.5f, 0.25f, 0.75f}) {
++    for (float x : {0.5f, 0.2f, 0.8f}) {
++      const Node* node = TopNodeAt(
++          page, PhysicalOffset(box.X() + LayoutUnit(box.Width() * x),
++                               box.Y() + LayoutUnit(box.Height() * y)));
++      const LayoutObject* hit = node ? node->GetLayoutObject() : nullptr;
++      if (hit && !hit->Style().IsInert() && IsIn(hit, area) &&
++          !LayerOf(hit, window, &area).object) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++enum class TvSight { kSeen, kUnderBar, kCovered };
++
++TvSight SightOf(Page& page, const TvItem& item, const PhysicalRect& window) {
++  auto* frame = DynamicTo<LocalFrame>(page.MainFrame());
++  if (!frame || item.seen.IsEmpty()) {
++    return TvSight::kCovered;
++  }
++  HitTestRequest::HitTestRequestType type =
++      HitTestRequest::kReadOnly | HitTestRequest::kListBased |
++      HitTestRequest::kAllowChildFrameContent;
++  if (!item.see_through) {
++    type |= HitTestRequest::kIgnoreZeroOpacityObjects;
++  }
++  const HitTestLocation location(item.seen);
++  const HitTestResult result =
++      frame->GetEventHandler().HitTestResultAtLocation(location, type);
++  for (const auto& node : result.ListBasedTestResult()) {
++    if (node == item.box || node == item.focus ||
++        FlatTreeTraversal::IsDescendantOf(*node, *item.box) ||
++        FlatTreeTraversal::IsDescendantOf(*node, *item.focus)) {
++      return TvSight::kSeen;
++    }
++  }
++  const Node* top = TopNodeAt(page, item.seen.Center());
++  const LayoutObject* cover = top ? top->GetLayoutObject() : nullptr;
++  const TvLayer layer = LayerOf(cover, window);
++  return layer.object && layer.is_bar ? TvSight::kUnderBar : TvSight::kCovered;
++}
++
++// A rectangle as seen along the arrow, which then always points forward.
++struct TvSpan {
++  STACK_ALLOCATED();
++
++ public:
++  TvSpan(Arrow arrow, const PhysicalRect& rect) {
++    const float left = rect.X().ToFloat(), right = rect.Right().ToFloat();
++    const float top = rect.Y().ToFloat(), bottom = rect.Bottom().ToFloat();
++    switch (arrow) {
++      case Arrow::kUp:
++        near = -bottom, far = -top, a = left, b = right;
++        break;
++      case Arrow::kLeft:
++        near = -right, far = -left, a = top, b = bottom;
++        break;
++      case Arrow::kRight:
++        near = left, far = right, a = top, b = bottom;
++        break;
++      default:
++        near = top, far = bottom, a = left, b = right;
++    }
++  }
++  float length() const { return far - near; }
++  float middle() const { return (near + far) / 2; }
++  bool Contains(const TvSpan& o) const {
++    return near <= o.near + 1 && o.far <= far + 1 && a <= o.a + 1 &&
++           o.b <= b + 1;
++  }
++
++  float near, far, a, b;
++};
++
++// How far `to` is from `from` in the arrow's direction, or nothing if it isn't
++// there. `across` is the place across the arrow to stay close to.
++std::optional<float> DistanceTo(Arrow arrow,
++                                const PhysicalRect& from_rect,
++                                const PhysicalRect& to_rect,
++                                float across,
++                                bool loose) {
++  const TvSpan from(arrow, from_rect);
++  const TvSpan to(arrow, to_rect);
++  const float side =
++      std::max(0.f, std::max(from.a, to.a) - std::min(from.b, to.b));
++  const float drift = std::max({0.f, to.a - across, across - to.b});
++  float ahead;
++  if (from.Contains(to)) {
++    // Into a box: its middle divides what the arrow and its opposite reach.
++    const bool same_line = to.length() > 0.4f * from.length();
++    if (to.middle() < from.middle() - 1 ||
++        (same_line && to.middle() < from.middle() + 0.1f * from.length())) {
++      return std::nullopt;
++    }
++    ahead = std::max(0.f, to.near - from.middle());
++  } else if (from.length() > 0 && to.Contains(from)) {
++    return std::nullopt;  // out of a box, not to it
++  } else {
++    const float shorter = std::min(from.length(), to.length());
++    if (loose ? to.middle() < from.middle() + 0.3f * shorter
++              : to.near < from.far - 0.35f * shorter) {
++      return std::nullopt;
++    }
++    ahead = std::max(0.f, to.near - from.far);
++  }
++  const float middle = std::abs((to.a + to.b) - (from.a + from.b)) / 2;
++  if (IsVertical(arrow)) {
++    return ahead + 2 * side + (side > 0 ? 40 : 0) + 0.3f * drift +
++           (drift > 0 ? 0.02f * middle : 0);
++  }
++  return ahead + 20 * side + 0.5f * drift + 0.1f * middle;
++}
++
++bool IsToggle(const HTMLInputElement& input) {
++  return input.type() == input_type_names::kCheckbox ||
++         input.type() == input_type_names::kRadio ||
++         input.type() == input_type_names::kFile;
++}
++
++// Collects what the arrows can select.
++class TvCollector {
++  STACK_ALLOCATED();
++
++ public:
++  TvCollector(Arrow arrow, const PhysicalRect& window)
++      : arrow_(arrow), window_(window), near_(window) {
++    near_.ExpandEdges(window.Height(), window.Width(), window.Height(),
++                      window.Width());
++  }
++
++  void Collect(Document& document, wtf_size_t parent) {
++    if (!document.View() || !document.GetLayoutView() ||
++        document.NeedsLayoutTreeUpdate() || document.View()->NeedsLayout()) {
++      return;
++    }
++    if (Element* root = document.documentElement()) {
++      Walk(*root, {parent});
++    }
++  }
++
++  void Finish() {
++    // Invisible controls that no label stands for: the button drawn below.
++    for (const auto& input : unseen_) {
++      if (!labelled_.Contains(input)) {
++        Element* around = FlatTreeTraversal::ParentElement(*input);
++        const LayoutObject* own = input->GetLayoutObject();
++        if (around && own && around->GetLayoutObject() &&
++            OwnBox(*own).Width() >= 8 && OwnBox(*own).Height() >= 8) {
++          const wtf_size_t at = Add(*input, *input, TvKind::kControl, {});
++          if (at != kNotFound) {
++            items_[at]->see_through = true;
++            items_[at]->box = around;
++          }
++        }
++      }
++    }
++    for (wtf_size_t i = items_.size(); i-- > 0;) {
++      TvItem& item = *items_[i];
++      item.dropped = IsOnlyAround(item);
++      if (item.parent == kNotFound) {
++        continue;
++      }
++      TvItem& around = *items_[item.parent];
++      if (item.dropped) {
++        around.inside += item.inside;
++        around.links_inside += item.links_inside;
++        around.cover =
++            std::max(around.cover, item.cover * AreaOf(item.whole) /
++                                       std::max(1.f, AreaOf(around.whole)));
++      } else {
++        ++around.inside;
++        around.links_inside += item.focus->IsLink();
++        around.cover = std::max(around.cover,
++                                AreaOf(Intersection(item.whole, around.whole)) /
++                                    std::max(1.f, AreaOf(around.whole)));
++      }
++      around.seen_inside +=
++          item.seen_inside + (!item.dropped && !item.seen.IsEmpty());
++      const bool scroller = item.kind == TvKind::kScroller;
++      const wtf_size_t first = item.dropped || scroller ? item.first : i;
++      const wtf_size_t last = item.dropped || scroller ? item.last : i;
++      if (first != kNotFound) {
++        around.first = first;
++      }
++      if (around.last == kNotFound) {
++        around.last = last;
++      }
++    }
++    // An area that scrolls and shows nothing to select is entered as a whole,
++    // by its own focus or through the next thing in it.
++    for (const auto& member : items_) {
++      TvItem& item = *member;
++      if (item.kind != TvKind::kScroller || item.dropped) {
++        continue;
++      }
++      if (!item.focus->IsFocusable(
++              Element::UpdateBehavior::kNoneForFocusManagement)) {
++        const wtf_size_t next = IsForward(arrow_) ? item.first : item.last;
++        if (next == kNotFound) {
++          item.dropped = true;
++        } else {
++          item.focus = items_[next]->focus;
++        }
++      }
++    }
++  }
++
++  const HeapVector<Member<TvItem>>& items() const { return items_; }
++
++ private:
++  struct State {
++    wtf_size_t parent = kNotFound;
++    bool hand = false;        // the hand pointer comes from an element around
++    bool in_control = false;  // inside a link or button
++    bool hidden = false;      // aria-hidden
++  };
++
++  void Walk(Element& element, State state) {
++    if (auto* area = DynamicTo<HTMLAreaElement>(element)) {
++      AddArea(*area, state);
++      return;
++    }
++    const LayoutObject* layout = element.GetLayoutObject();
++    const ComputedStyle* style = element.GetComputedStyle();
++    if (!layout && !element.HasDisplayContentsStyle() &&
++        !IsA<HTMLMapElement>(element)) {
++      return;
++    }
++    if (EqualIgnoringAsciiCase(
++            element.FastGetAttribute(html_names::kAriaHiddenAttr), "true")) {
++      state.hidden = true;
++    }
++    if (auto* owner = DynamicTo<HTMLFrameOwnerElement>(element)) {
++      auto* frame = DynamicTo<LocalFrame>(owner->ContentFrame());
++      if (frame && frame->GetDocument() && layout &&
++          InWindow(*layout, OwnBox(*layout)).Intersects(near_)) {
++        Collect(*frame->GetDocument(), state.parent);
++      }
++      return;
++    }
++
++    const bool usable = style && !style->IsInert() &&
++                        style->Visibility() == EVisibility::kVisible;
++    if (usable) {
++      const TvKind kind = KindOf(element, *style, state);
++      if (kind != TvKind::kNone) {
++        const wtf_size_t at = Add(element, element, kind, state);
++        if (at != kNotFound) {
++          items_[at]->hand = style->Cursor() == ECursor::kPointer;
++          state.parent = at;
++        }
++        if (kind == TvKind::kControl &&
++            (element.IsLink() || IsA<HTMLButtonElement>(element))) {
++          state.in_control = true;
++        }
++      } else if (auto* label = DynamicTo<HTMLLabelElement>(element)) {
++        AddLabel(*label, state);
++      }
++      if (auto* box = DynamicTo<LayoutBox>(layout);
++          box && !IsA<HTMLBodyElement>(element) &&
++          !IsA<HTMLHtmlElement>(element) &&
++          !IsA<HTMLFormControlElement>(element) &&
++          (box->HasScrollableOverflowX() || box->HasScrollableOverflowY())) {
++        const wtf_size_t at = Add(element, element, TvKind::kScroller, state);
++        if (at != kNotFound) {
++          state.parent = at;
++        }
++      }
++    }
++    state.hand = style && style->Cursor() == ECursor::kPointer;
++
++    if (IsA<HTMLInputElement>(element) || IsA<HTMLSelectElement>(element) ||
++        IsA<HTMLTextAreaElement>(element) || IsA<SVGUseElement>(element)) {
++      return;  // one control, whatever it is made of
++    }
++    if (const DisplayLockContext* lock = element.GetDisplayLockContext();
++        lock && lock->IsLocked()) {
++      return;  // not laid out as long as it is far away
++    }
++    for (Node* child = FlatTreeTraversal::FirstChild(element); child;
++         child = FlatTreeTraversal::NextSibling(*child)) {
++      if (auto* child_element = DynamicTo<Element>(child)) {
++        Walk(*child_element, state);
++      }
++    }
++  }
++
++  TvKind KindOf(Element& element, const ComputedStyle& style, State& state) {
++    if (IsA<HTMLHtmlElement>(element) || IsA<HTMLBodyElement>(element) ||
++        element.IsDisabledFormControl()) {
++      return TvKind::kNone;
++    }
++    const bool has_tab = element.FastHasAttribute(html_names::kTabindexAttr);
++    const bool quiet = has_tab && element.GetIntegralAttribute(
++                                      html_names::kTabindexAttr, 0) < 0;
++    const bool click =
++        element.HasJSBasedEventListeners(event_type_names::kClick);
++    bool native = element.IsLink() || IsA<HTMLButtonElement>(element) ||
++                  IsA<HTMLSelectElement>(element) ||
++                  IsA<HTMLTextAreaElement>(element);
++    if (auto* input = DynamicTo<HTMLInputElement>(element)) {
++      if (IsToggle(*input) && IsUnseen(*input, style)) {
++        unseen_.push_back(input);
++        return TvKind::kNone;
++      }
++      native = true;
++    }
++    if (native || (has_tab && !quiet) || IsA<HTMLSummaryElement>(element) ||
++        IsA<HTMLMediaElement>(element) ||
++        (element.FastHasAttribute(html_names::kContenteditableAttr) &&
++         IsRootEditableElement(element))) {
++      if (element.IsFocusable(
++              Element::UpdateBehavior::kNoneForFocusManagement)) {
++        if (!quiet) {
++          return TvKind::kControl;
++        }
++        return state.hidden && !IsA<HTMLFormControlElement>(element)
++                   ? TvKind::kNone
++                   : TvKind::kQuiet;
++      }
++      return TvKind::kNone;
++    }
++    if (state.in_control || state.hidden) {
++      return TvKind::kNone;
++    }
++    if (quiet) {
++      const AtomicString& role =
++          element.FastGetAttribute(html_names::kRoleAttr);
++      const bool part =
++          role == "tab" || role == "menuitem" || role == "menuitemcheckbox" ||
++          role == "menuitemradio" || role == "option" || role == "radio" ||
++          role == "treeitem" || role == "gridcell" || role == "button" ||
++          role == "link" || role == "checkbox" || role == "switch";
++      return part || click ? TvKind::kQuiet : TvKind::kNone;
++    }
++    if (auto* label = DynamicTo<HTMLLabelElement>(element);
++        label && label->Control()) {
++      return TvKind::kNone;  // see AddLabel()
++    }
++    return click || (style.Cursor() == ECursor::kPointer && !state.hand)
++               ? TvKind::kClickable
++               : TvKind::kNone;
++  }
++
++  static bool IsUnseen(const HTMLInputElement& input,
++                       const ComputedStyle& style) {
++    const LayoutObject* layout = input.GetLayoutObject();
++    if (!layout || style.Opacity() < 0.05f) {
++      return true;
++    }
++    const PhysicalRect box = OwnBox(*layout);
++    return box.Width() < 4 || box.Height() < 4;
++  }
++
++  // A label is the visible part of a check box, radio button or file field that
++  // the page hides to draw its own.
++  void AddLabel(HTMLLabelElement& label, const State& state) {
++    auto* input = DynamicTo<HTMLInputElement>(label.Control());
++    if (!input || input->IsDisabledFormControl() || !IsToggle(*input) ||
++        labelled_.Contains(input)) {
++      return;
++    }
++    const ComputedStyle* style = input->GetComputedStyle();
++    const bool drawn = input->GetLayoutObject() && style &&
++                       style->Visibility() == EVisibility::kVisible;
++    if (drawn && !IsUnseen(*input, *style)) {
++      return;
++    }
++    Element& focus = drawn ? static_cast<Element&>(*input) : label;
++    if (Add(focus, label, TvKind::kControl, state) != kNotFound) {
++      labelled_.insert(input);
++    }
++  }
++
++  void AddArea(HTMLAreaElement& area, const State& state) {
++    const HTMLImageElement* image = area.ImageElement();
++    const LayoutObject* layout = image ? image->GetLayoutObject() : nullptr;
++    if (!area.IsLink() || !layout || !area.GetDocument().View()) {
++      return;
++    }
++    auto* made = MakeGarbageCollected<TvItem>();
++    TvItem& item = *made;
++    item.focus = &area;
++    item.box = area.ImageElement();
++    item.layout = layout;
++    item.kind = TvKind::kControl;
++    item.parent = state.parent;
++    item.whole = area.GetDocument().View()->ConvertToRootFrame(
++        area.ComputeAbsoluteRect(layout));
++    item.place = item.whole;
++    item.seen = Intersection(item.whole, VisiblePart(*layout, window_));
++    if (item.whole.Intersects(near_)) {
++      items_.push_back(made);
++    }
++  }
++
++  // Links around floating or positioned content have no box of their own.
++  static Element* LargestInside(const Element& element) {
++    Element* best = nullptr;
++    float most = 0;
++    int left = 40;
++    for (Node* node = FlatTreeTraversal::FirstChild(element); node && left--;
++         node = FlatTreeTraversal::Next(*node, &element)) {
++      auto* child = DynamicTo<Element>(node);
++      if (child && child->GetLayoutObject()) {
++        const float size = AreaOf(OwnBox(*child->GetLayoutObject()));
++        if (size > most) {
++          best = child;
++          most = size;
++        }
++      }
++    }
++    return best;
++  }
++
++  wtf_size_t Add(Element& focus,
++                 Element& box,
++                 TvKind kind,
++                 const State& state) {
++    auto* made = MakeGarbageCollected<TvItem>();
++    TvItem& item = *made;
++    item.focus = &focus;
++    item.box = &box;
++    item.kind = kind;
++    item.parent = state.parent;
++    const LayoutObject* layout = box.GetLayoutObject();
++    if (layout && IsFar(*layout)) {
++      return kNotFound;
++    }
++    if (!layout || OwnBox(*layout).IsEmpty()) {
++      Element* inner = LargestInside(box);
++      if (!inner) {
++        return kNotFound;
++      }
++      item.box = inner;
++      layout = inner->GetLayoutObject();
++    }
++    item.layout = layout;
++    item.whole = InWindow(*layout, OwnBox(*layout));
++    if (item.whole.Width() < 3 || item.whole.Height() < 3 ||
++        !item.whole.Intersects(near_)) {
++      return kNotFound;
++    }
++    item.place = LineOf(*layout, item.whole, IsForward(arrow_));
++    if (item.whole.Intersects(window_)) {
++      item.seen = VisiblePart(*layout, window_);
++      const PhysicalRect part = Intersection(item.place, item.seen);
++      if (!part.IsEmpty()) {
++        item.place = part;
++      } else if (!item.seen.IsEmpty()) {
++        item.place = item.seen;
++      }
++    }
++    items_.push_back(made);
++    return items_.size() - 1;
++  }
++
++  // True if the box `object` is in is more than a screen away, with all it
++  // contains. Saves measuring every link of a long page.
++  bool IsFar(const LayoutObject& object) {
++    const LayoutBox* block = object.ContainingBox();
++    if (!block || IsA<LayoutView>(block)) {
++      return false;
++    }
++    if (auto it = far_.find(block); it != far_.end()) {
++      return it->value;
++    }
++    bool far = IsFar(*block);
++    if (!far) {
++      PhysicalRect rect = block->ScrollableOverflowRect();
++      rect.Unite(block->PhysicalBorderBoxRect());
++      far = !InWindow(*block, rect).Intersects(near_);
++    }
++    far_.Set(block, far);
++    return far;
++  }
++
++  // A box around controls rather than a control.
++  bool IsOnlyAround(const TvItem& item) const {
++    if (item.kind == TvKind::kScroller) {
++      return item.seen_inside > 0 || item.seen.IsEmpty();
++    }
++    if (!item.inside || IsA<HTMLMediaElement>(*item.focus) ||
++        item.focus->IsLink() || IsA<HTMLFormControlElement>(*item.focus)) {
++      return false;
++    }
++    if (AreaOf(item.whole) > 0.4f * AreaOf(window_)) {
++      return true;
++    }
++    // Frameworks listen for all clicks at the top of what they draw.
++    if (item.kind == TvKind::kClickable && !item.hand) {
++      return true;
++    }
++    return item.kind != TvKind::kControl &&
++           (item.cover >= 0.6f || (item.inside == 1 && item.links_inside == 1));
++  }
++
++  const Arrow arrow_;
++  const PhysicalRect window_;
++  PhysicalRect near_;  // the window and a screen more on every side
++  HeapVector<Member<TvItem>> items_;
++  HeapVector<Member<HTMLInputElement>> unseen_;
++  HeapHashSet<Member<HTMLInputElement>> labelled_;
++  HeapHashMap<Member<const LayoutBox>, bool> far_;
++};
++
++struct TvChoice {
++  float distance;
++  wtf_size_t index;
++};
++
++// Whether a control can be seen takes several hit tests, so only this many of
++// the nearest ones are looked at.
++constexpr wtf_size_t kMaxTvChoices = 40;
++constexpr wtf_size_t kMaxTvChoicesBeside = 20;
++
++Vector<TvChoice> Nearest(Vector<TvChoice> choices, wtf_size_t limit) {
++  std::ranges::sort(choices, {}, &TvChoice::distance);
++  if (choices.size() > limit) {
++    choices.Shrink(limit);
++  }
++  return choices;
++}
++
++// The element `start` stands for. The parts of a date field count as the field.
++Element* SelectedAt(Node* start) {
++  auto* current = DynamicTo<Element>(start);
++  while (current) {
++    ShadowRoot* root = current->ContainingShadowRoot();
++    if (!root || !root->IsUserAgent() || IsA<HTMLMediaElement>(root->host())) {
++      break;
++    }
++    current = &root->host();
++  }
++  if (current &&
++      (IsA<HTMLBodyElement>(*current) || IsA<HTMLHtmlElement>(*current))) {
++    return nullptr;
++  }
++  return current;
++}
++
++// The areas to search, from the inside out. `at` is the box of `current`, if
++// anything is selected in `document`.
++HeapVector<Member<LayoutBox>> AreasAround(const LayoutObject* at,
++                                          const Element* current,
++                                          const Document& document,
++                                          LayoutBox* page_area,
++                                          Arrow arrow) {
++  HeapVector<Member<LayoutBox>> areas;
++  if (at) {
++    const auto scrolls = [arrow](const LayoutBox& box) {
++      return IsA<LayoutView>(box) ||
++             (IsVertical(arrow) ? box.HasScrollableOverflowY()
++                                : box.HasScrollableOverflowX());
++    };
++    if (auto* own = DynamicTo<LayoutBox>(current->GetLayoutObject());
++        own && scrolls(*own)) {
++      areas.push_back(own);
++    }
++    for (LayoutBox* area = ScrollerAround(*at); area;
++         area = ScrollerAround(*area)) {
++      if (scrolls(*area)) {
++        areas.push_back(area);
++      }
++    }
++  } else if (LayoutView* view = document.GetLayoutView();
++             view && view != page_area) {
++    areas.push_back(view);
++  }
++  if (areas.empty() || areas.back() != page_area) {
++    areas.push_back(page_area);
++  }
++  return areas;
++}
++
++// The visible control nearest to `from`, in any direction.
++const TvItem* NearestInFront(Page& page,
++                             const HeapVector<Member<TvItem>>& items,
++                             const HeapHashSet<Member<Element>>& refused,
++                             const Element* current,
++                             const PhysicalRect& from,
++                             const PhysicalRect& window) {
++  Vector<TvChoice> choices;
++  for (wtf_size_t i = 0; i < items.size(); ++i) {
++    const TvItem& item = *items[i];
++    if (!item.dropped && !item.seen.IsEmpty() && item.focus != current &&
++        !refused.Contains(item.focus)) {
++      const PhysicalOffset a = item.place.Center(), b = from.Center();
++      choices.push_back(TvChoice{std::abs((a.left - b.left).ToFloat()) +
++                                     std::abs((a.top - b.top).ToFloat()),
++                                 i});
++    }
++  }
++  for (const TvChoice& choice : Nearest(std::move(choices), kMaxTvChoices)) {
++    const TvItem& item = *items[choice.index];
++    if (SightOf(page, item, window) == TvSight::kSeen) {
++      return &item;
++    }
++  }
++  return nullptr;
++}
++
++// The nearest visible control that is only partly in the arrow's direction.
++const TvItem* NearestBeside(Page& page,
++                            const HeapVector<Member<TvItem>>& items,
++                            const HeapHashSet<Member<Element>>& refused,
++                            const Element* current,
++                            Arrow arrow,
++                            const PhysicalRect& from,
++                            float across,
++                            const PhysicalRect& window) {
++  Vector<TvChoice> choices;
++  for (wtf_size_t i = 0; i < items.size(); ++i) {
++    const TvItem& item = *items[i];
++    if (item.dropped || item.focus == current || item.seen.IsEmpty() ||
++        refused.Contains(item.focus)) {
++      continue;
++    }
++    if (const auto distance =
++            DistanceTo(arrow, from, item.place, across, true)) {
++      choices.push_back(TvChoice{*distance, i});
++    }
++  }
++  for (const TvChoice& choice :
++       Nearest(std::move(choices), kMaxTvChoicesBeside)) {
++    const TvItem& item = *items[choice.index];
++    if (SightOf(page, item, window) == TvSight::kSeen) {
++      return &item;
++    }
++  }
++  return nullptr;
++}
++
++}  // namespace
++#endif  // defined(OS_WEBOS)
++
+ SpatialNavigationController::SpatialNavigationController(Page& page)
+     : page_(&page) {
+   DCHECK(page_->GetSettings().GetSpatialNavigationEnabled());
+@@ -184,10 +1108,20 @@ bool SpatialNavigationController::HandleArrowKeyboardEvent(
+   if (focused && focused != event->RawTarget()) {
+     // SpatNav does not need to handle this arrow key because
+     // the webpage had a key-handler that already moved focus.
++#if defined(OS_WEBOS)
++    // chromium-native (patch 0116): used all the same, or the browser would
++    // take an Up for the way to its toolbar.
++    return true;
++#else
+     return false;
++#endif
+   }
+ 
++#if defined(OS_WEBOS)
++  return AdvanceForTv(direction);
++#else
+   return Advance(direction);
++#endif
+ }
+ 
+ bool SpatialNavigationController::HandleEnterKeyboardEvent(
+@@ -237,6 +1171,13 @@ bool SpatialNavigationController::HandleEscapeKeyboardEvent(
+ 
+ void SpatialNavigationController::Trace(Visitor* visitor) const {
+   visitor->Trace(page_);
++#if defined(OS_WEBOS)
++  visitor->Trace(tv_selected_);
++  visitor->Trace(tv_frame_);
++  visitor->Trace(tv_scrolled_);
++  visitor->Trace(tv_document_);
++  visitor->Trace(tv_bar_);
++#endif
+ }
+ 
+ bool SpatialNavigationController::Advance(
+@@ -412,7 +1353,11 @@ void SpatialNavigationController::DispatchMouseMoveAt(Element* element) {
+     event_position = RectInViewport(*element).origin();
+     event_position.Offset(1, 1);
+   }
++  DispatchMouseMoveTo(event_position);
++}
+ 
++void SpatialNavigationController::DispatchMouseMoveTo(
++    const gfx::PointF& event_position) {
+   // TODO(bokan): Can we get better screen coordinates?
+   gfx::PointF event_position_screen = event_position;
+   int click_count = 0;
+@@ -490,4 +1435,461 @@ Element* SpatialNavigationController::GetFocusedElement() const {
+   return frame->GetDocument()->FocusedElement();
+ }
+ 
++#if defined(OS_WEBOS)
++bool SpatialNavigationController::AdvanceForTv(Arrow arrow) {
++  // A page may refuse the focus or send it back. Its scripts ran then, so the
++  // search starts again without that element.
++  HeapHashSet<Member<Element>> refused;
++  for (int i = 0; i < 6; ++i) {
++    switch (SearchForTv(arrow, refused)) {
++      case TvResult::kMoved:
++        return true;
++      case TvResult::kNothing:
++        return false;
++      case TvResult::kRefused:
++        break;
++    }
++  }
++  return false;
++}
++
++SpatialNavigationController::TvResult SpatialNavigationController::SearchForTv(
++    Arrow arrow,
++    HeapHashSet<Member<Element>>& refused) {
++  Node* start = StartingNode();
++  auto* main_frame = DynamicTo<LocalFrame>(page_->MainFrame());
++  if (!start || !main_frame || !main_frame->GetDocument() ||
++      !main_frame->View() || !start->GetDocument().View()) {
++    return TvResult::kNothing;
++  }
++  start->GetDocument().View()->UpdateAllLifecyclePhasesExceptPaint(
++      DocumentUpdateReason::kSpatialNavigation);
++  LayoutBox* const page_area = main_frame->GetDocument()->GetLayoutView();
++  if (!page_area) {
++    return TvResult::kNothing;
++  }
++  const PhysicalRect window =
++      PhysicalRect::EnclosingRect(page_->GetVisualViewport().VisibleRect());
++
++  Element* const current = SelectedAt(start);
++
++  TvCollector collector(arrow, window);
++  collector.Collect(*main_frame->GetDocument(), kNotFound);
++  collector.Finish();
++  const HeapVector<Member<TvItem>>& items = collector.items();
++
++  // Where the arrow starts.
++  const LayoutObject* at = nullptr;
++  bool see_through = false;
++  if (current) {
++    Element* shown =
++        tv_selected_ == current && tv_frame_ ? tv_frame_.Get() : current;
++    for (const auto& item : items) {
++      if (item->focus == current) {
++        shown = item->box;
++        see_through = item->see_through;
++        at = item->layout;
++        break;
++      }
++    }
++    if (!at) {
++      at = shown->GetLayoutObject();
++    }
++  }
++  PhysicalRect from;
++  bool placed = false;
++  if (at) {
++    const PhysicalRect seen = VisiblePart(*at, window);
++    if (!seen.IsEmpty()) {
++      from = Intersection(
++          LineOf(*at, InWindow(*at, OwnBox(*at)), !IsForward(arrow)), seen);
++      if (from.IsEmpty()) {
++        from = seen;
++      }
++      placed = true;
++    }
++  } else if (tv_document_ == &start->GetDocument() &&
++             (!refused.empty() || !tv_selected_ ||
++              !tv_selected_->isConnected() ||
++              !tv_selected_->GetLayoutObject())) {
++    // What was selected is gone: a dialog closed, an entry was removed.
++    from = Intersection(tv_place_, window);
++    placed = !from.IsEmpty();
++  }
++
++  const HeapVector<Member<LayoutBox>> areas =
++      AreasAround(at, current, start->GetDocument(), page_area, arrow);
++
++  if (!placed) {
++    if (!at && arrow == Arrow::kUp && RoomIn(*page_area, arrow) < 1) {
++      // Nothing selected at the top of the page: the toolbar.
++      return TvResult::kNothing;
++    }
++    for (const auto& area : areas) {
++      const PhysicalRect box = WindowOf(*area, window);
++      if (!box.IsEmpty()) {
++        from = OppositeEdge(arrow, box);
++        break;
++      }
++    }
++  }
++  const TvSpan from_span(arrow, from);
++  float across = placed ? (from_span.a + from_span.b) / 2 : from_span.a;
++  if (placed && IsVertical(arrow) && tv_column_ >= from_span.a &&
++      tv_column_ <= from_span.b) {
++    across = tv_column_;  // keeps the column across a wide thing
++  }
++  const TvLayer layer = LayerOf(at, window);
++
++  const auto select = [&](const TvItem& item) {
++    if (!SelectForTv(item.focus, item.box, window)) {
++      refused.insert(item.focus);
++      return TvResult::kRefused;
++    }
++    tv_column_ = IsVertical(arrow) ? across : -1;
++    return TvResult::kMoved;
++  };
++
++  // Something covers the page and the selection is behind it: whatever is
++  // nearest in front.
++  if (at && placed && !IsOpen(*page_, *page_area, window, window)) {
++    auto* mine = MakeGarbageCollected<TvItem>();
++    mine->focus = current;
++    mine->box = at->GetNode() ? DynamicTo<Element>(at->GetNode()) : nullptr;
++    if (!mine->box) {
++      mine->box = current;
++    }
++    mine->see_through = see_through;
++    mine->seen = from;
++    if (SightOf(*page_, *mine, window) == TvSight::kCovered) {
++      if (const TvItem* item =
++              NearestInFront(*page_, items, refused, current, from, window)) {
++        return select(*item);
++      }
++    }
++  }
++
++  for (wtf_size_t n = 0; n < areas.size(); ++n) {
++    LayoutBox& area = *areas[n];
++    const PhysicalRect box = WindowOf(area, window);
++    if (box.IsEmpty()) {
++      continue;
++    }
++    const float length =
++        (IsVertical(arrow) ? box.Height() : box.Width()).ToFloat();
++    float room = RoomIn(area, arrow);
++    if (room >= 1 && !IsOpen(*page_, area, box, window)) {
++      room = 0;
++    }
++    const float reach =
++        room >= 1 ? length * (IsVertical(arrow) ? 0.45f : 0.9f) : 0;
++    const TvSpan box_span(arrow, box);
++
++    Vector<TvChoice> choices;
++    for (wtf_size_t i = 0; i < items.size(); ++i) {
++      const TvItem& item = *items[i];
++      if (item.dropped || item.focus == current ||
++          refused.Contains(item.focus) || !IsIn(item.layout, area) ||
++          (n && IsIn(item.layout, *areas[n - 1]))) {
++        continue;
++      }
++      if (item.kind == TvKind::kScroller && at && at != item.layout &&
++          at->IsDescendantOf(item.layout)) {
++        continue;  // the area around the selection
++      }
++      // A header that sticks to the edge has its place further up in the text.
++      PhysicalRect place = item.place;
++      bool outside = item.seen.IsEmpty();
++      if (IsVertical(arrow) && room >= 1 && !outside) {
++        const TvLayer other = LayerOf(item.layout, window, &area);
++        if (other.is_sticky && other.is_bar && other.object != layer.object) {
++          place.Move(PhysicalOffset() - other.moved);
++          outside = !place.Intersects(box);
++        }
++      }
++      if (outside) {
++        const TvSpan span(arrow, place);
++        if (reach <= 0 || span.near > box_span.far + reach ||
++            span.far <= box_span.near || span.b <= box_span.a ||
++            span.a >= box_span.b ||
++            std::min(span.far, span.near + length) - box_span.far > room + 2) {
++          continue;
++        }
++      }
++      if (const auto distance = DistanceTo(arrow, from, place, across, false)) {
++        choices.push_back(TvChoice{*distance, i});
++      }
++    }
++
++    for (const TvChoice& choice : Nearest(std::move(choices), kMaxTvChoices)) {
++      const TvItem& item = *items[choice.index];
++      const TvLayer other = LayerOf(item.layout, window, &area);
++      const bool elsewhere = other.object && other.object != layer.object;
++      if (IsVertical(arrow) && room >= 1) {
++        // Things that stay in place are not next in the text: a header comes
++        // when the page is at its top, a notice at the bottom once.
++        const TvSpan span(arrow, item.place);
++        const bool below = span.b > from_span.a && span.a < from_span.b;
++        if (elsewhere && !(other.is_sticky && other.is_bar) &&
++            (arrow == Arrow::kUp || !other.is_bar ||
++             (tv_bar_ && tv_bar_ == other.object->GetNode())) &&
++            (other.is_bar || !below)) {
++          continue;
++        }
++        if (layer.object && !layer.is_bar && !other.object && !below) {
++          continue;
++        }
++      }
++      if (item.seen.IsEmpty()) {
++        // Outside, and nothing between it and the area hides it for good.
++        PhysicalRect rect = OwnBox(*item.layout);
++        if (!item.layout->MapToVisualRectInAncestorSpace(&area, rect) ||
++            rect.IsEmpty()) {
++          continue;
++        }
++      } else {
++        const TvSight sight = SightOf(*page_, item, window);
++        if (sight == TvSight::kCovered ||
++            (sight == TvSight::kUnderBar && room < 1)) {
++          continue;
++        }
++      }
++      if (elsewhere && other.is_bar && IsVertical(arrow)) {
++        if (!other.is_sticky) {
++          if (arrow == Arrow::kDown) {
++            tv_bar_ = other.object->GetNode();
++          }
++        } else if (ScrollableArea* scrolling = ScrollingOf(area);
++                   scrolling && room >= 1) {
++          // Back to where it belongs, so that what is above it comes next.
++          scrolling->ScrollBy(
++              ScrollOffset(
++                  0, (item.place.Y() - other.moved.top - box.Y()).ToFloat() -
++                         0.16f * box.Height().ToFloat()),
++              mojom::blink::ScrollType::kUser);
++        }
++      }
++      return select(item);
++    }
++
++    if (arrow == Arrow::kUp && layer.is_bar && IsIn(layer.object, area) &&
++        layer.rect.Center().top < box.Center().top) {
++      continue;  // from a header on to what is above: the toolbar at last
++    }
++    if (room >= 1 && ScrollForTv(area, arrow, std::min(room, length * 0.2f))) {
++      return TvResult::kMoved;
++    }
++  }
++
++  // Nothing further: something half beside it, except on the way up, where the
++  // toolbar is next.
++  if (arrow != Arrow::kUp && placed) {
++    if (const TvItem* item = NearestBeside(*page_, items, refused, current,
++                                           arrow, from, across, window)) {
++      return select(*item);
++    }
++  }
++  return TvResult::kNothing;
++}
++
++// Scrolls `area` by `step` in the direction of the arrow. False if it stayed
++// where it was.
++bool SpatialNavigationController::ScrollForTv(const LayoutBox& area,
++                                              Arrow arrow,
++                                              float step) {
++  const float signed_step = IsForward(arrow) ? step : -step;
++  ScrollableArea* const scrolling = ScrollingOf(area);
++  const ScrollOffset before = scrolling->GetScrollOffset();
++  // The page may put the offset back at once, or a moment later as snap points
++  // do; an arrow that moves nothing goes on. After two seconds the change may
++  // have come from the pointer's wheel.
++  const base::TimeTicks time = base::TimeTicks::Now();
++  const bool same = tv_scrolled_ == area.GetNode() &&
++                    tv_scrolled_arrow_ == arrow && tv_scrolled_from_ == before;
++  tv_scrolled_again_ = same ? tv_scrolled_again_ + 1 : 0;
++  const bool put_back = same && (tv_scrolled_again_ >= 2 ||
++                                 time - tv_scrolled_time_ < base::Seconds(2));
++  tv_scrolled_ = nullptr;
++  if (put_back) {
++    return false;
++  }
++  scrolling->ScrollBy(IsVertical(arrow) ? ScrollOffset(0, signed_step)
++                                        : ScrollOffset(signed_step, 0),
++                      mojom::blink::ScrollType::kUser);
++  if (scrolling->GetScrollOffset() == before) {
++    return false;
++  }
++  tv_scrolled_ = area.GetNode();
++  tv_scrolled_arrow_ = arrow;
++  tv_scrolled_from_ = before;
++  tv_scrolled_time_ = time;
++  return true;
++}
++
++bool SpatialNavigationController::SelectForTv(Element* element,
++                                              Element* box,
++                                              const PhysicalRect& window) {
++  Element* const before = GetFocusedElement();
++  ClearFocusInExitedFrames(page_->GetFocusController().FocusedFrame(),
++                           element->GetDocument().GetFrame());
++  element->Focus(FocusParams(SelectionBehaviorOnFocus::kReset,
++                             mojom::blink::FocusType::kSpatialNavigation,
++                             nullptr, FocusOptions::Create(),
++                             FocusTrigger::kUserGesture));
++  Element* const now = GetFocusedElement();
++  if (!now || now == before) {
++    return false;  // the page didn't let it have the focus
++  }
++  now->GetDocument().View()->UpdateAllLifecyclePhasesExceptPaint(
++      DocumentUpdateReason::kSpatialNavigation);
++  Element* shown = now;
++  if (now == element) {
++    shown = box;
++  } else if (element->ContainsIncludingHostElements(*now)) {
++    // It passed the focus on to something inside. A field with its button is
++    // shown as one, a list that selects one of its rows is not: the next arrow
++    // starts from that row.
++    const LayoutObject* whole = box->GetLayoutObject();
++    const LayoutObject* inner = now->GetLayoutObject();
++    const PhysicalRect part = inner ? OwnBox(*inner) : PhysicalRect();
++    if (!whole || part.Width() < 4 || part.Height() < 4 ||
++        OwnBox(*whole).Height() < part.Height() * 3) {
++      shown = box;
++    }
++  }
++  const LayoutObject* layout = shown->GetLayoutObject();
++  if (!layout) {
++    layout = now->GetLayoutObject();
++    shown = now;
++  }
++  if (layout) {
++    KeepInSightForTv(*layout, window);
++  }
++
++  // The frame is drawn by the element's style, see StyleAdjuster. Inside its
++  // edges if something would cut it off outside.
++  Element* const old_frame = tv_frame_;
++  tv_scrolled_ = nullptr;
++  tv_selected_ = now;
++  tv_document_ = &now->GetDocument();
++  tv_frame_ = shown;
++  tv_frame_inside_ = false;
++  other_tv_frame_ = shown != now;
++  if (layout) {
++    PhysicalRect rect = OwnBox(*layout);
++    const float ring = 6 * layout->Style().EffectiveZoom();
++    rect.Inflate(LayoutUnit(ring));
++    const PhysicalRect all = InWindow(*layout, rect);
++    PhysicalRect cut = rect;
++    layout->MapToVisualRectInAncestorSpace(nullptr, cut);
++    tv_frame_inside_ = all.Width() - cut.Width() > ring / 2 ||
++                       all.Height() - cut.Height() > ring / 2;
++    tv_place_ = InWindow(*layout, OwnBox(*layout));
++  }
++  for (Element* changed : {old_frame, shown, now}) {
++    if (changed && changed->isConnected()) {
++      changed->SetNeedsStyleRecalc(
++          kLocalStyleChange,
++          StyleChangeReasonForTracing::Create(style_change_reason::kControl));
++    }
++  }
++
++  // The hand pointer follows, for menus that open under it.
++  if (layout) {
++    const PhysicalRect line =
++        Intersection(LineOf(*layout, tv_place_, true), window);
++    if (!line.IsEmpty()) {
++      DispatchMouseMoveTo(gfx::PointF(
++          line.X().ToFloat() + std::min(line.Width().ToFloat() / 2, 24.f),
++          line.Center().top.ToFloat()));
++    }
++  }
++  return true;
++}
++
++// Scrolls the areas around the selection so that a part of what comes next
++// stays in view, and so that no bar covers it.
++void SpatialNavigationController::KeepInSightForTv(const LayoutObject& object,
++                                                   const PhysicalRect& window) {
++  const auto delta = [](float low, float high, float box_low, float box_high,
++                        float share) {
++    const float box = box_high - box_low;
++    const float size = high - low;
++    if (size >= box) {
++      return low > box_low || high < box_high ? low - box_low : 0.f;
++    }
++    const float margin = std::min(box * share, (box - size) / 2);
++    if (low < box_low + margin) {
++      return low - box_low - margin;
++    }
++    return high > box_high - margin ? high - box_high + margin : 0.f;
++  };
++  for (LayoutBox* area = ScrollerAround(object); area;
++       area = ScrollerAround(*area)) {
++    ScrollableArea* scrolling = ScrollingOf(*area);
++    const PhysicalRect box = WindowOf(*area, window);
++    if (!scrolling || box.IsEmpty()) {
++      continue;
++    }
++    const PhysicalRect rect = InWindow(object, OwnBox(object));
++    const float x = delta(rect.X().ToFloat(), rect.Right().ToFloat(),
++                          box.X().ToFloat(), box.Right().ToFloat(), 0.04f);
++    const float y = delta(rect.Y().ToFloat(), rect.Bottom().ToFloat(),
++                          box.Y().ToFloat(), box.Bottom().ToFloat(), 0.16f);
++    const bool scroll_x =
++        x != 0 && RoomIn(*area, x > 0 ? Arrow::kRight : Arrow::kLeft) > 0;
++    const bool scroll_y =
++        y != 0 && RoomIn(*area, y > 0 ? Arrow::kDown : Arrow::kUp) > 0;
++    if (scroll_x || scroll_y) {
++      scrolling->ScrollBy(ScrollOffset(scroll_x ? x : 0, scroll_y ? y : 0),
++                          mojom::blink::ScrollType::kUser);
++    }
++  }
++
++  // Bars higher than that margin.
++  const PhysicalRect seen = VisiblePart(object, window);
++  LayoutBox* area = ScrollerAround(object);
++  if (seen.IsEmpty() || !area) {
++    return;
++  }
++  const Node* top = TopNodeAt(*page_, seen.Center());
++  const LayoutObject* cover = top ? top->GetLayoutObject() : nullptr;
++  if (!cover || cover == &object || cover->IsDescendantOf(&object)) {
++    return;
++  }
++  const TvLayer bar = LayerOf(cover, window);
++  if (!bar.is_bar || bar.object == LayerOf(&object, window).object) {
++    return;
++  }
++  const float gap = window.Height().ToFloat() * 0.03f;
++  const float y = bar.rect.Center().top < window.Center().top
++                      ? (seen.Y() - bar.rect.Bottom()).ToFloat() - gap
++                      : (seen.Bottom() - bar.rect.Y()).ToFloat() + gap;
++  if (ScrollableArea* scrolling = ScrollingOf(*area)) {
++    scrolling->ScrollBy(ScrollOffset(0, y), mojom::blink::ScrollType::kUser);
++  }
++}
++
++bool SpatialNavigationController::HasTvFrame(const Element& element) const {
++  if (tv_selected_ && tv_selected_->IsFocused() && tv_frame_) {
++    return tv_frame_ == &element;
++  }
++  // The page moved the focus after a key, as menus and lists do.
++  // Not what only contains it: a shadow host counts as focused, too.
++  return element.GetDocument().FocusedElement() == &element &&
++         element.GetDocument().HadKeyboardEvent() &&
++         (element.IsLink() || IsA<HTMLFormControlElement>(element) ||
++          element.FastHasAttribute(html_names::kRoleAttr)) &&
++         element.FastGetAttribute(html_names::kRoleAttr) != "dialog";
++}
++
++void SpatialNavigationController::FocusLeft(const Element& element) {
++  if (tv_selected_ == &element && tv_frame_ && tv_frame_ != &element) {
++    tv_frame_->SetNeedsStyleRecalc(
++        kLocalStyleChange,
++        StyleChangeReasonForTracing::Create(style_change_reason::kControl));
++  }
++}
++#endif  // defined(OS_WEBOS)
++
+ }  // namespace blink
+diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_controller.h b/src/third_party/blink/renderer/core/page/spatial_navigation_controller.h
+--- a/src/third_party/blink/renderer/core/page/spatial_navigation_controller.h
++++ b/src/third_party/blink/renderer/core/page/spatial_navigation_controller.h
+@@ -5,9 +5,14 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_PAGE_SPATIAL_NAVIGATION_CONTROLLER_H_
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_PAGE_SPATIAL_NAVIGATION_CONTROLLER_H_
+ 
++#include "base/time/time.h"
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/core/page/spatial_navigation.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
++#include "third_party/blink/renderer/platform/heap/member.h"
++#include "ui/gfx/geometry/point_f.h"
++#include "ui/gfx/geometry/vector2d_f.h"
+ 
+ namespace blink {
+ 
+@@ -33,7 +38,32 @@ class CORE_EXPORT SpatialNavigationController final
+ 
+   void Trace(Visitor*) const;
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (webOS, patch 0116): the frame around what the remote's
++  // arrows selected. StyleAdjuster draws it, whatever the page's own style is.
++  // `other_tv_frame` is true while it is not around the focused element itself,
++  // but around the label that stands for it.
++  bool HasTvFrame(const Element&) const;
++  bool IsTvFrameInside() const { return tv_frame_inside_; }
++  static bool HasOtherTvFrame() { return other_tv_frame_; }
++  void FocusLeft(const Element&);
++#endif
++
+  private:
++#if defined(OS_WEBOS)
++  enum class TvResult { kMoved, kNothing, kRefused };
++
++  // The search for the remote's arrows, used instead of Advance().
++  bool AdvanceForTv(SpatialNavigationDirection);
++  TvResult SearchForTv(SpatialNavigationDirection,
++                       HeapHashSet<Member<Element>>& refused);
++  bool ScrollForTv(const LayoutBox& area,
++                   SpatialNavigationDirection,
++                   float step);
++  bool SelectForTv(Element*, Element* box, const PhysicalRect& window);
++  void KeepInSightForTv(const LayoutObject&, const PhysicalRect& window);
++#endif
++
+   // Entry-point into SpatialNavigation advancement. Will return true if an
+   // action (moving interest or scrolling), false otherwise.
+   bool Advance(SpatialNavigationDirection direction);
+@@ -75,6 +105,7 @@ class CORE_EXPORT SpatialNavigationController final
+   // we dispatch a mouse event outside of the page to simulate the pointer
+   // leaving the page (and clearing hover, producing mouse leave).
+   void DispatchMouseMoveAt(Element* element);
++  void DispatchMouseMoveTo(const gfx::PointF& event_position);
+ 
+   // Returns true if the element should be considered for navigation.
+   bool IsValidCandidate(const Element* element) const;
+@@ -86,6 +117,23 @@ class CORE_EXPORT SpatialNavigationController final
+   Element* GetFocusedElement() const;
+ 
+   Member<Page> page_;
++
++#if defined(OS_WEBOS)
++  WeakMember<Element> tv_selected_;  // what the arrows gave the focus to
++  WeakMember<Element> tv_frame_;     // what the frame is around
++  WeakMember<Node> tv_scrolled_;     // the last arrow scrolled this
++  SpatialNavigationDirection tv_scrolled_arrow_ =
++      SpatialNavigationDirection::kNone;
++  gfx::Vector2dF tv_scrolled_from_;
++  base::TimeTicks tv_scrolled_time_;
++  int tv_scrolled_again_ = 0;  // how often in a row from the same place
++  WeakMember<Document> tv_document_;
++  WeakMember<Node> tv_bar_;  // the bar at the bottom that Down has been in
++  PhysicalRect tv_place_;    // where the selection was, in the window
++  float tv_column_ = -1;     // kept while going up and down
++  bool tv_frame_inside_ = false;
++  static inline bool other_tv_frame_ = false;
++#endif
+ };
+ 
+ }  // namespace blink
+diff --git a/src/third_party/blink/renderer/core/paint/outline_painter.cc b/src/third_party/blink/renderer/core/paint/outline_painter.cc
+--- a/src/third_party/blink/renderer/core/paint/outline_painter.cc
++++ b/src/third_party/blink/renderer/core/paint/outline_painter.cc
+@@ -42,6 +42,12 @@ float FocusRingStrokeWidth(const ComputedStyle& style) {
+   // Draw focus ring with thickness in proportion to the zoom level, but never
+   // so narrow that it becomes invisible.
+   static constexpr float kWidth = 3.0f;
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0116): the frame of the remote's selection is wider.
++  if (style.OutlineWidth() > kWidth * style.EffectiveZoom()) {
++    return style.OutlineWidth();
++  }
++#endif
+   return (style.EffectiveZoom() >= 1.0f)
+              ? ui::NativeTheme::AdjustBorderWidthByZoom(kWidth,
+                                                         style.EffectiveZoom())
