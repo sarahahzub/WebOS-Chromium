@@ -1,0 +1,52 @@
+# Flags for testing
+
+Switches for finding the cause of a problem or trying something that is off by default. For everyday use the settings in
+[TV Tools](README.md#tv-tools) are enough. Flags can change or go away with any version.
+
+## How to set a flag
+
+You need SSH access to the TV (Developer Mode or a rooted TV).
+
+1. Open the browser once, so that its folder `/tmp/io.github.sarahahzub.chromium` is there.
+2. Write the flags into `media.opts` in that folder, one per line. For example:
+   `echo memprofile=full >> /tmp/io.github.sarahahzub.chromium/media.opts`
+3. Close the browser and open it again.
+
+To turn all flags off, delete the file and reopen the browser:
+`rm /tmp/io.github.sarahahzub.chromium/media.opts`. A TV restart also clears them.
+
+## All flags
+
+| Flag | What it does |
+|---|---|
+| `gpu=off` | Use software drawing to check a startup or display problem. Hardware video stays available. |
+| `gpuprobe` | Run the graphics driver checks and record the results in `media.log`. |
+| `memprofile=full`, `=medium`, `=saver` | That memory profile, whatever TV Tools is set to. |
+| `js=lite`, `js=full` | Saver's lighter pages on or off, whatever the profile. `js=lite` also turns the optimizing JavaScript compilers off. |
+| `wasmfree=N` | Refuse a WebAssembly memory of more than 96 MB when it is larger than N % of the free memory (default 120). `wasmfree=0`: no check. |
+| `newtab=classic` | Chrome's New Tab page in any profile. `ntpbar=on` also brings back its Google bar and footer. |
+| `navtrim=on`, `navtrim=off` | The memory cleanup after leaving a large page on or off, whatever the profile. |
+| `fresh=off`, `fresh=N` | `off`: one page process for all sites, as in 1.1.39 and older. `N`: a new process above N MB instead of 32; `fresh=0` always starts a new one. |
+| `settle=off` | Don't free a page's loading garbage 5 seconds after it has loaded. |
+| `strings=off` | Don't compress the large scripts and styles of the page on screen. |
+| `fork=off` | Start the process that pages are copied from as a second full program. |
+| `zygote=off` | Start every page process from scratch, as in 1.1.39 and older. |
+| `vthrottle=on` | Offer 30 fps video decoded in software only every second screen refresh (drops about 5% of its frames). |
+| `pictures=off` | Chromium's own limit for unused decoded pictures (192 MB) instead of 8 MB. |
+| `tiles=off` | Keep drawn parts of a page that are far from the screen until the page has been still for 30 seconds. |
+| `jxl=on` | Offer sites JPEG XL pictures. Off because decoding one can take seconds here, and such sites have AVIF or WebP too. |
+| `readahead=off` | Don't read the browser's files ahead while the start is prepared. |
+| `live=off` | webOS 5 and newer: live streams (cloud gaming, video calls) are decoded in software, as in 1.1.38 and older. |
+| `guard=off` | Don't close a page when the TV is about to run out of memory. |
+| `crashdumps=on` | Write crash files to `data/profile/Crash Reports`. They are never sent. |
+| `stats=on` | Collect Chrome's internal statistics, for `chrome://histograms`. |
+| `storage=separate` | The storage service in its own process, as in 1.1.28 and older. |
+| `maintenance=classic` | TV Tools wakes every 30 seconds for its memory check, as in 1.1.28 and older. |
+| `smp=ndl` | webOS 3.9 and 4: hardware video through LG's older NDL player instead of the buffered player. |
+| `hwvideo=on` | webOS 3: use LG's player again after it failed once and was turned off. |
+| `esaudio=off` | webOS 5 and newer: a video's AAC or Opus sound is decoded by the browser and sent to the TV as PCM, as in 1.1.7 and older, instead of going to the TV's own decoder. `esaudio=aac` does this for Opus only. |
+| `esaudio=on` | webOS 4 (test): a video's AAC sound goes to the TV's own decoder instead of being decoded by the browser. Opus sound (most YouTube videos) stays as before. |
+| `dolby=off` | webOS 5 and newer: sites aren't offered Dolby Digital (AC-3, E-AC-3) sound, as in 1.1.26 and older. |
+| `hdr=off` | No HDR: pages see an SDR screen and the TV isn't told about HDR video, as in 1.1.26 and older. `hdr=on` turns HDR on without asking the TV whether it supports it. |
+| `dovi=on`, `dovi=off` | Dolby Vision on or off, whatever TV Tools is set to and the TV reports. `dovi=on` needs HDR to be on. |
+| `omnibox=lite` | A lighter address bar for the remote: 5 suggestions, fewer suggestion sources, and suggestions only after a short pause in typing. On an LG C1 it reacts in about 90 ms instead of 160 ms. |

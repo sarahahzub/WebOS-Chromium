@@ -5,12 +5,13 @@ an IPK was made. It builds the main branch only, and only when started by hand.
 
 ## Release steps
 
-1. Change `main`: push to it directly, or merge a pull request. Add a `## New in <version>` section to `README.md`
-   for the release notes.
+1. Change `main`: push to it directly, or merge a pull request. Add the version under `## Changelog` in
+   `README.md`, for the release notes: `### <version> (<date>): major update`, or `#### <version> (<date>)` under
+   "Minor updates".
 2. **Actions → Build WebOS Chromium → Run workflow** on `main`, with a new version (x.y.z). A version that is
    already a published release is refused.
-3. The build ends with a **pre-release** `v<version>`: the IPK, its manifest, and the `## New in <version>` section
-   of `README.md` as notes (no notes if there is no such section). A pre-release is never the latest release, so
+3. The build ends with a **pre-release** `v<version>`: the IPK, its manifest, and the version's entry in
+   `README.md` as notes (no notes if there is no such entry). A pre-release is never the latest release, so
    no TV is offered it yet. Running the build again with the same version replaces that pre-release.
 4. Test the IPK from the pre-release on a TV.
 5. **Actions → Publish update → Run workflow** with the version. It makes `v<version>` the latest release and

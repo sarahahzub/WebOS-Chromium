@@ -159,7 +159,7 @@ jobs:
       hours: ${{ inputs.hours }}
       seed_run: ${{ inputs.seed_run }}
 
-  # The IPK and its manifest on the pre-release v<version>, notes from README.md's "## New in <version>" (ci/release.sh).
+  # The IPK and its manifest on the pre-release v<version>, notes from README.md's Changelog (ci/release.sh).
   # Not "latest", so no TV is offered it until Actions > Publish update.
   release:
     name: Pre-release

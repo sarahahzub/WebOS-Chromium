@@ -2,7 +2,8 @@
 # release.sh VERSION SHA IPK_DIR SRC_DIR: attaches a finished CI build to the pre-release v<VERSION> (build.yml, job
 # Release). A pre-release is never "latest", so neither Homebrew Channel's main repository (it reads
 # releases/latest/download/<id>.manifest.json) nor webosbrew/apps.json offer it as an update: publish.yml does that.
-#   notes:    the "## New in <VERSION>" section of SRC_DIR/README.md; none = no notes
+#   notes:    the version's entry under "## Changelog" in SRC_DIR/README.md ("### <VERSION> ..." for a major
+#             update, "#### <VERSION> ..." for a minor one), up to the next heading; none = no notes
 #   manifest: the app's entry in SRC_DIR/webosbrew/apps.json with this version, IPK URL, sha256 and size
 # A pre-release of the same version is replaced (a rebuild); a published release is never touched.
 # NOTES_ONLY=1 prints the notes and the manifest without touching GitHub (for testing).
@@ -22,10 +23,10 @@ import re, sys
 readme, ver, title = sys.argv[1], sys.argv[2], sys.argv[3]
 lines, body, inside = open(readme, encoding="utf-8").read().splitlines(), [], False
 for l in lines:
-    if re.match(r"^## ", l):
+    if re.match(r"^#{1,4} ", l):
         if inside:
             break
-        inside = re.match(r"^## New in v?%s\s*$" % re.escape(ver), l) is not None
+        inside = re.match(r"^####? v?%s(\s.*)?$" % re.escape(ver), l) is not None
         continue
     if inside:
         body.append(l)
@@ -60,7 +61,7 @@ case "$pre" in
 false) echo "::error::$TAG is already a published release: not changed"; exit 1 ;;
 true)  echo "replacing the pre-release $TAG (rebuild)"; gh release delete "$TAG" -R "$REPO" --cleanup-tag -y ;;
 esac
-[ -s "$OUT/notes.md" ] && notes=(--notes-file "$OUT/notes.md") || { echo "no '## New in $VER' in README.md: no notes"; notes=(--notes ""); }
+[ -s "$OUT/notes.md" ] && notes=(--notes-file "$OUT/notes.md") || { echo "no entry for $VER in README.md: no notes"; notes=(--notes ""); }
 gh release create "$TAG" -R "$REPO" --target "$SHA" --title "${TITLE:-Chromium Browser} $VER" "${notes[@]}" \
 	--prerelease --latest=false "$IPK" "$OUT/$ID.manifest.json"
 url=$(gh release view "$TAG" -R "$REPO" --json url --jq .url)

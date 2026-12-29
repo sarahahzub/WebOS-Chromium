@@ -10,13 +10,13 @@ history, downloads and extensions from the Chrome Web Store. No root needed.</p>
   <li>Hardware video decoding on every site, up to 1080p60.</li>
   <li>The remote's arrows, OK and Back move through pages, menus and tabs. The Magic Remote pointer works as a
     mouse, and typing uses LG's on-screen keyboard.</li>
-  <li>TV Tools, built in on the toolbar: a video quality limit for any site, TV versions of websites, lite mode, a
+  <li>TV Tools, built in on the toolbar: a video quality limit for any site, TV versions of websites, memory profiles, a
     tab limit and unloading of background tabs.</li>
   <li>Bookmarks and settings are kept on the TV and survive reboots.</li>
 </ul>
 
 <h3>Which TVs</h3>
-<p>webOS 4.4 (2018-2019 models) and newer. Check Settings &gt; Support &gt; TV Information &gt; webOS TV Version.
+<p>webOS 3.4 (2016 models with the latest firmware) and newer. Check Settings &gt; Support &gt; TV Information &gt; webOS TV Version.
 On older TVs the app shows a message and closes.</p>
 
 <h3>Moving from the old Chromium app</h3>
@@ -26,7 +26,7 @@ logins don't move. Then remove Chromium (old).</p>
 
 <h3>No sandbox</h3>
 <p>Chromium's sandbox can't run in a Developer Mode app (the TV's kernel has no user namespaces or seccomp), so the
-browser runs without it. All sites share one page process, and the GPU and network code run in the browser process.
+browser runs without it. Sites can share a page process, and the GPU and network code run in the browser process.
 A page that exploits a bug in Chromium could reach everything the browser holds: cookies and logins for every site,
 and saved passwords (stored without a system keyring). Keep the browser updated, and think twice before signing in
 to important accounts or saving passwords on the TV.</p>

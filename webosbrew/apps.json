@@ -25,7 +25,7 @@
         },
         "ipkSize": 118280444
       },
-      "shortDescription": "Native Chromium with GPU drawing and hardware video. webOS 4.4 and newer",
+      "shortDescription": "Native Chromium with GPU drawing and hardware video. webOS 3.4 and newer",
       "fullDescriptionUrl": "https://raw.githubusercontent.com/sarahahzub/WebOS-Chromium/main/webosbrew/description.html"
     },
     {
