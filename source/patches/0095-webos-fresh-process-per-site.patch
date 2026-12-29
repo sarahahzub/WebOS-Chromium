@@ -1,0 +1,151 @@
+# why: All pages shared one process for the browser's whole life, and what a site leaves behind there (memory still in
+# use here and there in otherwise empty blocks, fonts, caches) stayed: after six sites an empty page held 79 MB, 55 MB
+# more than New Tab. run.sh allows two page processes (--renderer-process-limit=2), so an address that is typed or
+# opened from New Tab gets a new process and the old one ends with all it had. For links Chromium does the same only
+# together with its back/forward cache, which is off here; with CN_WEBOS_FRESH_PROCESS it does it without. Its rules stay:
+# never while another window could script this one, not for rel="opener", reloads, frames or within a site.
+# A process is only left when it holds more than CN_WEBOS_FRESH_PROCESS MB of its own, in RAM or swapped out (run.sh: 32),
+# because a new one has to load scripts, fonts and styles again. When there are as many page processes as allowed, the
+# smallest one is taken. Only processes the page could use count, not those of extensions or isolated sites.
+# media.opts "fresh=off" turns it off.
+diff --git a/src/content/browser/renderer_host/render_frame_host_manager.cc b/src/content/browser/renderer_host/render_frame_host_manager.cc
+--- a/src/content/browser/renderer_host/render_frame_host_manager.cc
++++ b/src/content/browser/renderer_host/render_frame_host_manager.cc
+@@ -5,6 +5,7 @@
+ #include "content/browser/renderer_host/render_frame_host_manager.h"
+ 
+ #include <stddef.h>
++#include <stdlib.h>
+ 
+ #include <algorithm>
+ #include <cstddef>
+@@ -2980,7 +2981,10 @@ RenderFrameHostManager::ShouldProactivelySwapBrowsingInstance(
+   }
+   // We should only do proactive swap if it's needed for
+   // the back-forward cache (and the bfcache flag is enabled).
+-  if (!IsBackForwardCacheEnabled()) {
++  // chromium-native (webOS, patch 0095): or to leave the old site's process,
++  // and with it everything the old site left behind there.
++  static const bool fresh_process = getenv("CN_WEBOS_FRESH_PROCESS") != nullptr;
++  if (!IsBackForwardCacheEnabled() && !fresh_process) {
+     return BrowsingContextGroupSwap::CreateNoSwap(
+         ShouldSwapBrowsingInstance::kNo_ProactiveSwapDisabled);
+   }
+@@ -3077,6 +3081,17 @@ RenderFrameHostManager::ShouldProactivelySwapBrowsingInstance(
+ 
+   bool same_site = is_same_site.Get(*render_frame_host_, destination_url_info);
+ 
++  // chromium-native (webOS, patch 0095): the conditions above apply to this
++  // swap too; the back-forward cache's own do not.
++  if (!IsBackForwardCacheEnabled()) {
++    return same_site
++               ? BrowsingContextGroupSwap::CreateNoSwap(
++                     ShouldSwapBrowsingInstance::
++                         kNo_NotNeededForBackForwardCache)
++               : BrowsingContextGroupSwap::CreateProactiveSwap(
++                     ShouldSwapBrowsingInstance::kYes_CrossSiteProactiveSwap);
++  }
++
+   auto bfcache_eligibility = GetNavigationController()
+                                  .GetBackForwardCache()
+                                  .GetFutureBackForwardCacheEligibilityPotential(
+diff --git a/src/content/browser/renderer_host/render_process_host_impl.cc b/src/content/browser/renderer_host/render_process_host_impl.cc
+--- a/src/content/browser/renderer_host/render_process_host_impl.cc
++++ b/src/content/browser/renderer_host/render_process_host_impl.cc
+@@ -7,12 +7,15 @@
+ 
+ #include "content/browser/renderer_host/render_process_host_impl.h"
+ 
++#include <stdlib.h>
++
+ #include <algorithm>
+ #include <atomic>
+ #include <limits>
+ #include <list>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <ranges>
+ #include <set>
+ #include <utility>
+@@ -55,6 +58,7 @@
+ #include "base/numerics/safe_conversions.h"
+ #include "base/observer_list.h"
+ #include "base/process/process_handle.h"
++#include "base/process/process_metrics.h"
+ #include "base/rand_util.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+@@ -315,6 +319,56 @@ namespace content {
+ 
+ namespace {
+ 
++// chromium-native (webOS, patch 0095): how much memory of its own (in RAM or
++// swapped out) a page process may have and still take the next site.
++// CN_WEBOS_FRESH_PROCESS is that limit in MB (run.sh); unset, Chromium's own
++// rules apply.
++const std::optional<uint64_t>& FreshProcessLimit() {
++  static const std::optional<uint64_t> limit = [] {
++    const char* mb = getenv("CN_WEBOS_FRESH_PROCESS");
++    return mb ? std::make_optional(uint64_t{strtoul(mb, nullptr, 10)} << 20)
++              : std::nullopt;
++  }();
++  return limit;
++}
++
++// The process that should take `site_instance`, or null for a new one: the
++// smallest of those that may take it, if that is below the limit or if there
++// are as many of them as allowed. Processes it cannot use (extensions,
++// isolated sites such as a sign-in frame) do not count.
++RenderProcessHost* GetSmallProcessHost(SiteInstanceImpl* site_instance) {
++  RenderProcessHost* smallest = nullptr;
++  uint64_t smallest_size = 0;
++  size_t count = 0;
++  for (auto iter = RenderProcessHost::AllHostsIterator(); !iter.IsAtEnd();
++       iter.Advance()) {
++    RenderProcessHost* host = iter.GetCurrentValue();
++    if (host->IsSpare() || !host->IsInitializedAndNotDead() ||
++        !RenderProcessHostImpl::MayReuseAndIsSuitable(host, site_instance)) {
++      continue;
++    }
++    ++count;
++    uint64_t size = 0;  // of a process that is still starting
++    if (host->GetProcess().IsValid()) {
++      const auto info = base::ProcessMetrics::CreateProcessMetrics(
++                            host->GetProcess().Handle())
++                            ->GetMemoryInfo();
++      if (!info.has_value()) {
++        continue;
++      }
++      size = info->rss_anon_bytes + info->vm_swap_bytes;
++    }
++    if (!smallest || size < smallest_size) {
++      smallest = host;
++      smallest_size = size;
++    }
++  }
++  return smallest_size < *FreshProcessLimit() ||
++                 count >= RenderProcessHost::GetMaxRendererProcessCount()
++             ? smallest
++             : nullptr;
++}
++
+ using perfetto::protos::pbzero::ChromeTrackEvent;
+ 
+ // Stores the maximum number of renderer processes the content module can
+@@ -5621,7 +5675,14 @@ RenderProcessHost* RenderProcessHostImpl::GetProcessHostForSiteInstance(
+ 
+   // If not (or if none found), see if the process limit was reached, in which
+   // case an existing process should be used if possible."
+-  if (!render_process_host && IsProcessLimitReached()) {
++  // chromium-native (webOS, patch 0095): with a limit on their size, see above.
++  if (!render_process_host && FreshProcessLimit()) {
++    render_process_host = GetSmallProcessHost(site_instance);
++    if (render_process_host) {
++      site_instance->set_process_assignment(
++          SiteInstanceProcessAssignment::REUSED_EXISTING_PROCESS);
++    }
++  } else if (!render_process_host && IsProcessLimitReached()) {
+     render_process_host = GetExistingProcessHost(site_instance);
+     if (render_process_host) {
+       site_instance->set_process_assignment(

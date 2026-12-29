@@ -1,0 +1,95 @@
+# 0096 webOS: things of the previous page, and color recipes, in a page process.
+# why: (1) Skia's cache of drawn letters has a limit of 1 MB but does not count most of what it holds: 5.6 MB after six
+# sites, and through it 3 MB of web fonts of pages long gone. It is emptied when a new page starts, before anything of it
+# is drawn. (2) The colors of form controls were kept as recipes with one result each (0.4 MB per page process).
+# (3) A process left by its last page (0095) stays for up to 30 s when the site has a service worker, and
+# V8 keeps the page's heap in it: 112 MB next to the new page, 14 s after leaving YouTube. It is now freed at once.
+diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/render_frame_impl.cc
+--- a/src/content/renderer/render_frame_impl.cc
++++ b/src/content/renderer/render_frame_impl.cc
+@@ -8,7 +8,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++#include "base/memory/memory_pressure_listener.h"
+ #include "third_party/blink/public/web/web_element.h"
++#include "third_party/skia/include/core/SkGraphics.h"
+ #include "v8/include/v8-statistics.h"
+ #endif
+ 
+@@ -4076,6 +4078,27 @@ void RenderFrameImpl::FrameDetached(blink::DetachReason detach_reason) {
+     mhtml_body_loader_client_.reset();
+   }
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0096): that was the last page in this process. It
++  // ends now, unless a service worker of the site keeps it for up to 30 s, and
++  // V8 would keep the page's heap for most of that time. Nobody is waiting for
++  // this process, so it frees everything it can.
++  if (g_frame_map.Get().empty()) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE, base::BindOnce([] {
++          if (g_frame_map.Get().empty()) {
++            base::MemoryPressureListener::NotifyMemoryPressure(
++                base::MEMORY_PRESSURE_LEVEL_CRITICAL);
++            // The level is remembered, and the caches of a page that gets this
++            // process later would have a limit of 0.
++            base::MemoryPressureListener::NotifyMemoryPressure(
++                base::MEMORY_PRESSURE_LEVEL_NONE);
++          }
++        }),
++        base::Milliseconds(300));
++  }
++#endif
++
+   delete this;
+   // Object is invalid after this point.
+ }
+@@ -4157,6 +4180,14 @@ void RenderFrameImpl::DidCommitNavigation(
+   NavigationState* navigation_state = document_state->navigation_state();
+   DCHECK(!navigation_state->WasWithinSameDocument());
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0096): the letter shapes the previous page drew, and
++  // through them its web fonts. Nothing of the new page is drawn yet.
++  if (IsMainFrame()) {
++    SkGraphics::PurgeFontCache();
++  }
++#endif
++
+   TRACE_EVENT2("navigation,benchmark,rail",
+                "RenderFrameImpl::didStartProvisionalLoad", "frame_token",
+                frame_token_, "url",
+diff --git a/src/ui/color/color_provider.h b/src/ui/color/color_provider.h
+--- a/src/ui/color/color_provider.h
++++ b/src/ui/color/color_provider.h
+@@ -47,6 +47,10 @@ class COMPONENT_EXPORT(COLOR) ColorProvider {
+   // |id|.
+   SkColor GetColor(ColorId id) const;
+ 
++  // chromium-native (patch 0096): sets the result color for |id| without a
++  // mixer.
++  void SetFinalColor(ColorId id, SkColor color) { color_map_[id] = color; }
++
+   void SetColorForTesting(ColorId id, SkColor color);
+   void GenerateColorMapForTesting();
+   const ColorMap& color_map_for_testing() { return color_map_; }
+diff --git a/src/ui/color/color_provider_utils.cc b/src/ui/color/color_provider_utils.cc
+--- a/src/ui/color/color_provider_utils.cc
++++ b/src/ui/color/color_provider_utils.cc
+@@ -458,10 +458,12 @@ std::unique_ptr<ColorProvider> CreateColorProviderFromRendererColorMap(
+     const RendererColorMap& renderer_color_map) {
+   std::unique_ptr<ColorProvider> color_provider =
+       std::make_unique<ColorProvider>();
+-  ui::ColorMixer& mixer = color_provider->AddMixer();
+-
++  // chromium-native (webOS, patch 0096): the colors are final, so they go into
++  // the result table itself. A mixer recipe for each of them took 0.4 MB in
++  // every page process.
+   for (const auto& table : kRendererColorIdMap) {
+-    mixer[table.color_id] = {renderer_color_map.at(table.renderer_color_id)};
++    color_provider->SetFinalColor(
++        table.color_id, renderer_color_map.at(table.renderer_color_id));
+   }
+ 
+   return color_provider;

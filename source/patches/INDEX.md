@@ -52,6 +52,15 @@ or are no longer needed.
 | `0083-webos-sync-tvtools-load.patch` | On Chromium 159, UnpackedInstaller::LoadFromCommandLine runs PreloadCheckGroup asynchronously before calling InstallExtension(), so StartupBrowserCreator opens chrome://new-tab-page/ (spawning a persistent --ntp-process renderer, ~33 MiB Private_Dirty / ~74 MiB PSS) before TV Tools registers its New Tab override. |
 | `0084-webos-fullscreen-dip-bounds.patch` | On Chromium 159, WaylandWindowWebos::SetContentsBounds() passed DIP sizes (GetContentsSize() and display::Screen::GetPrimaryDisplay().bounds()) to SetBoundsInPixels(), which divides by device_scale_factor again. |
 | `0086-webos-fullscreen-only-when-requested.patch` | Chromium 159 started without tabs, address bar and menu. |
+| `0089-webos-drop-relocation-pages.patch` | Chrome is position independent, so the dynamic linker reads 9 MB of relocations from the file at every process start. |
+| `0091-webos-early-zygote.patch` | The zygote is normally this program executed a second time, so the dynamic linker writes the same 6 MB of relocated tables twice, once for the browser and once for the zygote and its renderers, and does that work twice at every start. |
+| `0092-webos-compress-foreground-strings.patch` | Chromium keeps the source text of scripts compressed when it is not used, but only in background tabs and only after a minute. |
+| `0093-webos-no-histograms.patch` | This port sends usage statistics to nobody, but every process collected them. |
+| `0094-webos-small-string-cache.patch` | Blink gives every page and worker thread a 256 KB lookup cache for short strings. |
+| `0095-webos-fresh-process-per-site.patch` | All pages shared one process for the browser's whole life, and what a site leaves behind there (memory still in use here and there in otherwise empty blocks, fonts, caches) stayed: after six sites an empty page held 79 MB, 55 MB more than New Tab. run.sh allows two page processes (--renderer-process-limit=2), so an address that is typed or opened from New Tab gets a new process and the old one ends with all it had. |
+| `0096-webos-page-leftovers.patch` | (1) Skia's cache of drawn letters has a limit of 1 MB but does not count most of what it holds. |
 | `0101-webos-long-page-title.patch` | A Wayland message holds at most 4096 bytes, and the title goes to the TV in one. |
 | `0102-webos-desktop-user-agent.patch` | Neva's Chromium says "Web0S; Linux" in the user agent. |
+| `0103-webos-wasm-memory-limit.patch` | Some pages ask for very large WebAssembly memories, such as 512 MB for a key derivation at sign-in. |
 | `0108-webos-live-video-decoder.patch` | Live video (WebRTC: Xbox Cloud Gaming, calls) was decoded in software, on one CPU core: media streams don't go through media::Renderer, where patch 0023 hands ordinary video to the TV's decoder (issue #57). |
+| `0131-webos-close-background-pages-first.patch` | When the TV runs out of memory, run.sh's memory guard closed the largest page, which is often the one in front. |

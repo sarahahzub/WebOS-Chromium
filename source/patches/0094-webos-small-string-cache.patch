@@ -1,0 +1,19 @@
+# 0094 webOS: smaller per-thread cache of short strings.
+# why: Blink gives every page and worker thread a 256 KB lookup cache for short strings. New Tab has four such threads.
+# 32 KB is enough for the strings that repeat.
+diff --git a/src/third_party/blink/renderer/platform/wtf/text/atomic_string_table.cc b/src/third_party/blink/renderer/platform/wtf/text/atomic_string_table.cc
+--- a/src/third_party/blink/renderer/platform/wtf/text/atomic_string_table.cc
++++ b/src/third_party/blink/renderer/platform/wtf/text/atomic_string_table.cc
+@@ -44,8 +44,10 @@ constexpr StringImpl::size_type kSmallStringLengthLimit = 16;
+ // Consider doing this from an idle task if memory becomes an issue.
+ // Alternatively, use the cache only for the main thread.
+ struct alignas(64) SmallStringCache {
+-  // The cache size is 2^13 = 8192 entries (256 KB per thread).
+-  static constexpr size_t kLogSize = 13;
++  // The cache size is 2^10 = 1024 entries (32 KB per thread).
++  // chromium-native (webOS, patch 0094): was 2^13 (256 KB). Every page and
++  // worker thread fills one of its own.
++  static constexpr size_t kLogSize = 10;
+   static constexpr size_t kSize = 1 << kLogSize;
+   static constexpr size_t kHashShift = 64 - kLogSize;
+ 

@@ -1,0 +1,44 @@
+# 0092 webOS: compress large script and style texts of the page on screen.
+# why: Chromium keeps the source text of scripts compressed when it is not used, but only in background tabs and only
+# after a minute. A TV shows one page, so nothing was ever compressed: 8 MB of text on GitHub. run.sh turns the feature
+# LessAggressiveParkableString off (media.opts "strings=off" leaves it on); this patch starts after 15 s instead of 60 s
+# and never works while a page is loading.
+diff --git a/src/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc b/src/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc
+--- a/src/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc
++++ b/src/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc
+@@ -581,8 +581,11 @@ bool ParkableStringManager::IsPaused() const {
+     return true;
+   }
+ 
++  // chromium-native (webOS, patch 0092): with the feature off strings are also
++  // compressed in the foreground, but not while a page is loading: its scripts
++  // are still being used then.
+   if (!base::FeatureList::IsEnabled(features::kLessAggressiveParkableString)) {
+-    return false;
++    return rail_mode_ == RAILMode::kLoad;
+   }
+ 
+   return !(backgrounded_ && (rail_mode_ != RAILMode::kLoad));
+diff --git a/src/third_party/blink/renderer/platform/bindings/parkable_string_manager.h b/src/third_party/blink/renderer/platform/bindings/parkable_string_manager.h
+--- a/src/third_party/blink/renderer/platform/bindings/parkable_string_manager.h
++++ b/src/third_party/blink/renderer/platform/bindings/parkable_string_manager.h
+@@ -95,7 +95,9 @@ class PLATFORM_EXPORT ParkableStringManager : public RAILModeObserver,
+   // use-case. The spare renderer might have a long lifetime on first addition
+   // of a parkable string but it does not indicate a higher chance of the
+   // renderer staying alive for a long time.
+-  constexpr static base::TimeDelta kFirstParkingDelay{base::Seconds(60)};
++  // chromium-native (patch 0092): 15 s, not 60 s. There is no spare renderer
++  // here, and a page that is still open after 15 s is being read.
++  constexpr static base::TimeDelta kFirstParkingDelay{base::Seconds(15)};
+ 
+   static const char* kAllocatorDumpName;
+ 
+@@ -204,7 +206,7 @@ class PLATFORM_EXPORT ParkableStringManager : public RAILModeObserver,
+   // never. We want to allow strings to be dropped quickly, to reduce peak
+   // memory usage, particularly as reading and decompressing strings is
+   // typically very cheap.
+-  constexpr static base::TimeDelta kAgingInterval = base::Seconds(2);
++  constexpr static base::TimeDelta kAgingInterval = base::Seconds(4);
+   constexpr static base::TimeDelta kLessAggressiveAgingInterval =
+       base::Seconds(10);
+ 

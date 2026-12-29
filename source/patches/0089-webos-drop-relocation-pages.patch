@@ -1,0 +1,65 @@
+# why: Chrome is position independent, so the dynamic linker reads 9 MB of relocations from the file at every process
+# start. Nothing reads them again, but they stayed mapped. main() lets go of those pages.
+diff --git a/src/chrome/app/chrome_exe_main_aura.cc b/src/chrome/app/chrome_exe_main_aura.cc
+--- a/src/chrome/app/chrome_exe_main_aura.cc
++++ b/src/chrome/app/chrome_exe_main_aura.cc
+@@ -2,9 +2,10 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#include "build/build_config.h"
+-
++#include <link.h>
++#include <stdint.h>
+ #include <stdio.h>
++#include <sys/mman.h>
+ #include <unistd.h>
+ 
+ #include "base/process/early_zygote_linux.h"
+@@ -19,7 +20,46 @@ extern "C" {
+ int ChromeMain(int argc, const char** argv);
+ }
+ 
++// Defined by the linker: the start of this program in memory. link.h declares
++// _DYNAMIC, this program's dynamic section.
++extern "C" const char __ehdr_start[] __attribute__((visibility("hidden")));
++
++namespace {
++
++// chromium-native (webOS, patch 0089): the dynamic linker has read 9 MB of
++// relocations from the file by now and nothing reads them again, but they stay
++// mapped in every process it started. Let go of those pages. They are clean
++// and read-only, so a later read would only load them from the file again.
++void DropRelocationPages() {
++  const uintptr_t base = reinterpret_cast<uintptr_t>(__ehdr_start);
++  uintptr_t start = 0;
++  size_t size = 0;
++  for (const ElfW(Dyn)* d = _DYNAMIC; d->d_tag != DT_NULL; ++d) {
++    if (d->d_tag == DT_REL) {
++      start = d->d_un.d_ptr;
++    } else if (d->d_tag == DT_RELSZ) {
++      size = d->d_un.d_val;
++    }
++  }
++  if (!start || !size) {
++    return;
++  }
++  // glibc before 2.35 replaces the offset with the address in place.
++  if (start < base) {
++    start += base;
++  }
++  const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
++  const uintptr_t from = (start + page - 1) & ~(page - 1);
++  const uintptr_t to = (start + size) & ~(page - 1);
++  if (to > from) {
++    madvise(reinterpret_cast<void*>(from), to - from, MADV_DONTNEED);
++  }
++}
++
++}  // namespace
++
+ int main(int argc, const char** argv) {
++  DropRelocationPages();
+   int rv = ChromeMain(argc, argv);
+   // chromium-native (patch 0066): leave without the shared libraries'
+   // destructors.

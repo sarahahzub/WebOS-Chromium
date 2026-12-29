@@ -1,0 +1,84 @@
+# 0103 webOS: a page gets no WebAssembly memory that the TV can't hold.
+# why: some pages ask for very large WebAssembly memories, such as 512 MB for a key derivation at sign-in. On a TV with
+# 150 MB free that fills the memory within seconds and the tab is killed, while a refused request is an error a page can
+# handle. New or grown Wasm memory of more than 96 MB is refused when it is
+# more than CN_WASM_FREE_PERCENT (run.sh: 120) percent of MemAvailable, by the engine's own out-of-memory path: the page
+# gets a RangeError (or -1 from memory.grow). Unset or 0: no check.
+diff --git a/src/v8/src/objects/backing-store.cc b/src/v8/src/objects/backing-store.cc
+--- a/src/v8/src/objects/backing-store.cc
++++ b/src/v8/src/objects/backing-store.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "src/objects/backing-store.h"
+ 
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <optional>
+ 
+@@ -39,6 +41,36 @@ namespace {
+ constexpr size_t kFullGuardSize32 = uint64_t{8} * GB;
+ #endif
+ 
++#if V8_ENABLE_WEBASSEMBLY
++// chromium-native (patch 0103): whether the TV has room for {bytes} more of Wasm
++// memory: at most CN_WASM_FREE_PERCENT percent of what is available now
++// (0 or unset: no check). Small requests always pass; swapping absorbs them.
++bool WasmMemoryFits(size_t bytes) {
++#if V8_OS_LINUX
++  constexpr size_t kAlwaysAllowed = size_t{96} * MB;
++  static const int percent = [] {
++    const char* value = getenv("CN_WASM_FREE_PERCENT");
++    return value ? atoi(value) : 0;
++  }();
++  if (percent <= 0 || bytes <= kAlwaysAllowed) return true;
++  FILE* file = fopen("/proc/meminfo", "re");
++  if (!file) return true;
++  char line[128];
++  unsigned long available_kb = 0;
++  bool known = false;
++  while (!known && fgets(line, sizeof(line), file)) {
++    known = sscanf(line, "MemAvailable: %lu kB", &available_kb) == 1;
++  }
++  fclose(file);
++  // Kernels before 3.14 don't report it.
++  if (!known) return true;
++  return uint64_t{bytes} / KB <= uint64_t{available_kb} * percent / 100;
++#else
++  return true;
++#endif  // V8_OS_LINUX
++}
++#endif  // V8_ENABLE_WEBASSEMBLY
++
+ std::atomic<uint32_t> next_backing_store_id_{1};
+ 
+ // Allocation results are reported to UMA
+@@ -445,6 +477,18 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+       (wasm_memory == WasmMemoryFlag::kWasmMemory32 ||
+        (is_wasm_memory64 && v8_flags.wasm_memory64_trap_handling))};
+ 
++  // chromium-native (patch 0103): refuse what the TV can't hold, after giving
++  // garbage (such as an earlier Wasm memory) a chance to go.
++  auto fits = [initial_pages] {
++    return WasmMemoryFits(initial_pages * wasm::kWasmPageSize);
++  };
++  if (!fits() && (isolate == nullptr ||
++                  !isolate->heap()->allocator()->RetryCustomAllocate(
++                      fits, internal::AllocationType::kOld,
++                      GarbageCollectionReason::kAllocationFailure))) {
++    return {};
++  }
++
+   auto TryAllocate = [isolate, initial_pages, wasm_memory, shared,
+                       has_guard_regions](size_t maximum_pages) {
+     auto result = TryAllocateAndPartiallyCommitMemory(
+@@ -566,6 +610,9 @@ std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
+ 
+   size_t new_length = new_pages * wasm::kWasmPageSize;
+ 
++  // chromium-native (patch 0103): see WasmMemoryFits().
++  if (!WasmMemoryFits(new_length - old_length)) return {};
++
+   // Try to adjust the permissions on the memory.
+   if (!i::SetPermissions(GetPlatformPageAllocator(), buffer_start_, new_length,
+                          PageAllocator::kReadWrite)) {

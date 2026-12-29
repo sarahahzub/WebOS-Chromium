@@ -1,0 +1,324 @@
+
+# why: the zygote is normally this program executed a second time, so the dynamic linker writes the same 6 MB of
+# relocated tables twice, once for the browser and once for the zygote and its renderers, and does that work twice at
+# every start. Upstream does it so that renderers do not know the browser's addresses; this port runs without a sandbox
+# (webOS has no user namespaces), where that protects nothing. With CN_WEBOS_EARLY_ZYGOTE (run.sh) and --no-sandbox the
+# browser forks first thing in main(), with one thread; the child waits, gets the command line, environment and sockets
+# LaunchZygote() would have started it with, and runs on as the zygote. If anything does not fit, LaunchProcess() is
+# used as before. media.opts "fork=off" turns it off.
+diff --git a/src/base/BUILD.gn b/src/base/BUILD.gn
+--- a/src/base/BUILD.gn
++++ b/src/base/BUILD.gn
+@@ -2428,6 +2428,8 @@ component("base") {
+     configs += linux_configs
+     all_dependent_configs += linux_configs
+     sources += [
++      "process/early_zygote_linux.cc",  # chromium-native (patch 0091)
++      "process/early_zygote_linux.h",
+       "process/set_process_title_linux.cc",
+       "process/set_process_title_linux.h",
+       "system/sys_info_linux.cc",
+diff --git a/src/base/process/early_zygote_linux.cc b/src/base/process/early_zygote_linux.cc
+new file mode 100644
+--- /dev/null
++++ b/src/base/process/early_zygote_linux.cc
+@@ -0,0 +1,214 @@
++// Copyright 2026 The WebOS Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// chromium-native (webOS, patch 0091).
++#include "base/process/early_zygote_linux.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/prctl.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <string_view>
++#include <tuple>
++#include <utility>
++
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/files/scoped_file.h"
++#include "base/posix/eintr_wrapper.h"
++#include "base/posix/file_descriptor_shuffle.h"
++#include "base/posix/unix_domain_socket.h"
++
++extern char** environ;
++
++namespace base {
++
++namespace {
++
++// The browser's end of the socket, and the child waiting at the other one.
++int g_early_zygote_fd = -1;
++pid_t g_early_zygote_pid = 0;
++// Room for the strings of argv and environ, where the kernel put them.
++size_t g_string_space = 0;
++
++constexpr size_t kMaxFds = 8;
++
++struct Header {
++  uint32_t argc;
++  uint32_t envc;
++  uint32_t fd_count;
++  int32_t fd_targets[kMaxFds];
++};
++
++bool HasSwitch(const char* const* argv, std::string_view name, bool prefix) {
++  for (size_t i = 1; UNSAFE_TODO(argv[i]); ++i) {
++    const std::string_view arg(UNSAFE_TODO(argv[i]));
++    if (prefix ? arg.starts_with(name) : arg == name) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// The size of the strings of `argv` and environ if they follow each other as
++// the kernel lays them out (setproctitle_init() needs the same), else 0.
++size_t StringSpace(const char* const* argv) {
++  const char* p = UNSAFE_TODO(argv[0]);
++  const char* const start = p;
++  for (const char* const* list :
++       {argv, const_cast<const char* const*>(environ)}) {
++    for (size_t i = 0; UNSAFE_TODO(list[i]); ++i) {
++      if (UNSAFE_TODO(list[i]) != p) {
++        return 0;
++      }
++      UNSAFE_TODO(p += strlen(p) + 1);
++    }
++  }
++  return static_cast<size_t>(p - start);
++}
++
++// In the child: waits for the command line and takes it over.
++void BecomeZygote(int fd, char* space, int* argc, const char*** argv) {
++  // Nothing is freed here: argv and environ live as long as the process.
++  std::vector<uint8_t>& message =
++      *new std::vector<uint8_t>(sizeof(Header) + g_string_space);
++  std::vector<ScopedFD> fds;
++  const ssize_t size = UnixDomainSocket::RecvMsg(fd, message, &fds);
++  if (size == 0) {
++    _exit(0);  // The browser is gone, or did not need a zygote.
++  }
++  Header header;
++  if (size < static_cast<ssize_t>(sizeof(header))) {
++    _exit(127);
++  }
++  UNSAFE_TODO(memcpy(&header, message.data(), sizeof(header)));
++  if (header.fd_count > kMaxFds || header.fd_count != fds.size()) {
++    _exit(127);
++  }
++
++  // argv and then environ, in the place of the browser's: that is where
++  // /proc/<pid>/cmdline and setproctitle() look.
++  const size_t length = static_cast<size_t>(size) - sizeof(header);
++  UNSAFE_TODO(memset(space, 0, g_string_space));
++  UNSAFE_TODO(memcpy(space, message.data() + sizeof(header), length));
++  char** list = new char*[header.argc + header.envc + 2];
++  char* p = space;
++  size_t n = 0;
++  for (uint32_t count : {header.argc, header.envc}) {
++    for (uint32_t i = 0; i < count; ++i) {
++      if (p >= UNSAFE_TODO(space + length)) {
++        _exit(127);
++      }
++      UNSAFE_TODO(list[n++]) = p;
++      UNSAFE_TODO(p += strlen(p) + 1);
++    }
++    UNSAFE_TODO(list[n++]) = nullptr;
++  }
++  *argc = static_cast<int>(header.argc);
++  *argv = const_cast<const char**>(list);
++  environ = UNSAFE_TODO(list + header.argc + 1);
++
++  // From here on what LaunchProcess() does between fork() and exec().
++  const int null_fd = HANDLE_EINTR(open("/dev/null", O_RDONLY | O_CLOEXEC));
++  if (null_fd < 0 || HANDLE_EINTR(dup2(null_fd, STDIN_FILENO)) < 0) {
++    _exit(127);
++  }
++  InjectiveMultimap shuffle;
++  InjectiveMultimap keep;
++  for (size_t i = 0; i < fds.size(); ++i) {
++    const int target = UNSAFE_TODO(header.fd_targets[i]);
++    shuffle.emplace_back(fds[i].get(), target, false);
++    keep.emplace_back(fds[i].get(), target, false);
++    std::ignore = fds[i].release();
++  }
++  if (!ShuffleFileDescriptors(&shuffle)) {
++    _exit(127);
++  }
++  CloseSuperfluousFds(keep);  // Also closes `fd` and `null_fd`.
++  prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
++}
++
++}  // namespace
++
++void ForkEarlyZygote(int* argc, const char*** argv) {
++  const char* const* args = *argv;
++  if (!getenv("CN_WEBOS_EARLY_ZYGOTE") || HasSwitch(args, "--type=", true) ||
++      !HasSwitch(args, "--no-sandbox", false) ||
++      HasSwitch(args, "--no-zygote", false) ||
++      HasSwitch(args, "--single-process", false)) {
++    return;
++  }
++  g_string_space = StringSpace(args);
++  if (!g_string_space) {
++    return;
++  }
++  int fds[2];
++  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) {
++    return;
++  }
++  char* const space = const_cast<char*>(UNSAFE_TODO(args[0]));
++  const pid_t pid = fork();
++  if (pid == 0) {
++    close(fds[0]);
++    BecomeZygote(fds[1], space, argc, argv);
++    return;
++  }
++  close(fds[1]);
++  if (pid < 0) {
++    close(fds[0]);
++    return;
++  }
++  g_early_zygote_fd = fds[0];
++  g_early_zygote_pid = pid;
++}
++
++pid_t StartEarlyZygote(const std::vector<std::string>& argv,
++                       const FileHandleMappingVector& fds) {
++  if (g_early_zygote_fd < 0) {
++    return 0;
++  }
++  const ScopedFD socket(std::exchange(g_early_zygote_fd, -1));
++  const pid_t pid = std::exchange(g_early_zygote_pid, 0);
++
++  Header header = {};
++  header.argc = static_cast<uint32_t>(argv.size());
++  header.fd_count = static_cast<uint32_t>(fds.size());
++  std::string strings;
++  for (const std::string& arg : argv) {
++    strings.append(arg.c_str(), arg.size() + 1);
++  }
++  for (size_t i = 0; UNSAFE_TODO(environ[i]); ++i, ++header.envc) {
++    strings.append(UNSAFE_TODO(environ[i]));
++    strings.push_back('\0');
++  }
++  std::vector<int> sent;
++  bool ok = fds.size() <= kMaxFds && strings.size() <= g_string_space;
++  if (ok) {
++    for (size_t i = 0; i < fds.size(); ++i) {
++      sent.push_back(fds[i].first);
++      UNSAFE_TODO(header.fd_targets[i]) = fds[i].second;
++    }
++    std::vector<uint8_t> message(sizeof(header) + strings.size());
++    UNSAFE_TODO(memcpy(message.data(), &header, sizeof(header)));
++    UNSAFE_TODO(memcpy(message.data() + sizeof(header), strings.data(),
++                       strings.size()));
++    ok = UnixDomainSocket::SendMsg(socket.get(), message, sent);
++  }
++  if (!ok) {
++    kill(pid, SIGKILL);
++    HANDLE_EINTR(waitpid(pid, nullptr, 0));
++    return 0;
++  }
++  return pid;
++}
++
++}  // namespace base
+diff --git a/src/base/process/early_zygote_linux.h b/src/base/process/early_zygote_linux.h
+new file mode 100644
+--- /dev/null
++++ b/src/base/process/early_zygote_linux.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 The WebOS Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// chromium-native (webOS, patch 0091).
++#ifndef BASE_PROCESS_EARLY_ZYGOTE_LINUX_H_
++#define BASE_PROCESS_EARLY_ZYGOTE_LINUX_H_
++
++#include <sys/types.h>
++
++#include <string>
++#include <vector>
++
++#include "base/base_export.h"
++#include "base/process/launch.h"
++
++namespace base {
++
++// The zygote is normally this program executed a second time, so the dynamic
++// linker writes the same 6 MB of relocated tables twice: once for the browser
++// and once for the zygote and its renderers. Without a sandbox the zygote may
++// as well be a fork of the browser taken before main() has done anything; both
++// then share those pages.
++//
++// ForkEarlyZygote() must be the first thing main() does in the browser process,
++// while there is one thread. In the browser it returns at once. In the child it
++// returns when StartEarlyZygote() was called, with the zygote's own command
++// line and environment in place; if the browser exits first, so does the child.
++BASE_EXPORT void ForkEarlyZygote(int* argc, const char*** argv);
++
++// Turns the waiting child into a process started with `argv`, this process'
++// environment and `fds`, as LaunchProcess() would. Returns its pid, or 0 if
++// there is no such child or it cannot take them: use LaunchProcess() then.
++BASE_EXPORT pid_t StartEarlyZygote(const std::vector<std::string>& argv,
++                                   const FileHandleMappingVector& fds);
++
++}  // namespace base
++
++#endif  // BASE_PROCESS_EARLY_ZYGOTE_LINUX_H_
+diff --git a/src/chrome/app/chrome_exe_main_aura.cc b/src/chrome/app/chrome_exe_main_aura.cc
+--- a/src/chrome/app/chrome_exe_main_aura.cc
++++ b/src/chrome/app/chrome_exe_main_aura.cc
+@@ -60,6 +60,9 @@ void DropRelocationPages() {
+ 
+ int main(int argc, const char** argv) {
+   DropRelocationPages();
++  // chromium-native (webOS, patch 0091): in the zygote this returns with the
++  // zygote's own command line.
++  base::ForkEarlyZygote(&argc, &argv);
+   int rv = ChromeMain(argc, argv);
+   // chromium-native (patch 0066): leave without the shared libraries'
+   // destructors.
+diff --git a/src/content/browser/zygote_host/zygote_host_impl_linux.cc b/src/content/browser/zygote_host/zygote_host_impl_linux.cc
+--- a/src/content/browser/zygote_host/zygote_host_impl_linux.cc
++++ b/src/content/browser/zygote_host/zygote_host_impl_linux.cc
+@@ -15,6 +15,7 @@
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/posix/unix_domain_socket.h"
++#include "base/process/early_zygote_linux.h"
+ #include "base/process/kill.h"
+ #include "base/process/memory.h"
+ #include "base/strings/strcat.h"
+@@ -202,8 +203,15 @@ ZygoteLaunchCompletionCallback ZygoteHostImpl::LaunchZygote(
+     sandbox_host->SetupLaunchEnvironment();
+   }
+ 
++  // chromium-native (webOS, patch 0091): main() may have forked a process that
++  // waits to become the zygote.
++  const pid_t early_pid =
++      (use_namespace_sandbox_ || use_suid_sandbox_)
++          ? 0
++          : base::StartEarlyZygote(cmd_line->argv(), options.fds_to_remap);
+   base::Process process =
+-      (is_sandboxed_zygote && use_namespace_sandbox_)
++      early_pid ? base::Process(early_pid)
++      : (is_sandboxed_zygote && use_namespace_sandbox_)
+           ? sandbox::NamespaceSandbox::LaunchProcess(*cmd_line, options)
+           : base::LaunchProcess(*cmd_line, options);
+   CHECK(process.IsValid()) << "Failed to launch zygote process";
