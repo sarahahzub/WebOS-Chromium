@@ -677,10 +677,6 @@ static void smp_volume(void *obj, int vol, const char *why) {
 // The renderer says PLAY 0 before the OPEN of such a stream. Then the player is muted, runs until it reports its first
 // position (the wanted frame is on the screen), is paused, and plays on from there at PLAY 1.
 enum { HOLD_NO = 0, HOLD_WAIT = 1, HOLD_PAUSED = 2 };
-static struct {
-  uint64_t token[2];
-  int set;
-} hold_cfg;  // the last PLAY 0
 static pthread_mutex_t hold_mu = PTHREAD_MUTEX_INITIALIZER;
 static int hold;        // HOLD_* of the current stream
 static void *hold_obj;  // its player object
@@ -1919,7 +1915,44 @@ static void load_watch(void) {
   refuse(cur_owner);
   stream_close("player error");
 }
-static void stream_open(int fd, const struct cn_open *o) {
+// Preambles can interleave on different sockets, even for the same video token.
+// OpusHead is the only private audio data used by the formatter (up to 140 bytes).
+struct stream_metadata {
+  uint64_t hold_token[2];
+  int hold_set;  // PLAY 0 before OPEN on this socket
+  unsigned char audio[sizeof(struct cn_audiocfg) + 140];
+  uint32_t audio_len;
+  struct cn_hdrcfg hdr;
+  struct cn_dovicfg dovi;
+};
+
+static void capture_audio(struct stream_metadata *m, const unsigned char *p, uint32_t len) {
+  struct cn_audiocfg cfg;
+  m->audio_len = 0;
+  if (len < sizeof cfg) return;
+  memcpy(&cfg, p, sizeof cfg);
+  uint32_t n = cfg.header_len;
+  if (cfg.codec != 2 || n > len - sizeof cfg || n > sizeof m->audio - sizeof cfg) n = 0;
+  m->audio_len = sizeof cfg + n;
+  memcpy(m->audio, p, m->audio_len);
+}
+
+static void load_metadata(const struct stream_metadata *m, const struct cn_open *o) {
+  es_cfg.codec = 0;
+  hdr_cfg.set = 0;
+  dovi_cfg.profile = 0;
+  if (o->audio_rate && m->audio_len && !memcmp(m->audio, o->token, sizeof o->token))
+    es_audiocfg(m->audio, m->audio_len);
+  if (m->hdr.transfer && !memcmp(m->hdr.token, o->token, sizeof o->token))
+    hdr_message((const unsigned char *)&m->hdr, sizeof m->hdr);
+  if (m->dovi.profile && !memcmp(m->dovi.token, o->token, sizeof o->token))
+    dovi_message((const unsigned char *)&m->dovi, sizeof m->dovi);
+  if (es_cfg.codec) es_cur = es_cfg;
+  if (hdr_cfg.set) hdr_cur = hdr_cfg;
+  if (dovi_cfg.profile) dovi_cur = dovi_cfg;
+}
+
+static void stream_open(int fd, const struct cn_open *o, const struct stream_metadata *metadata) {
   if (live_cfg.busy && !memcmp(live_cfg.token, o->token, sizeof o->token)) return;  // patch 0108: refused
   lost_remove(fd);
   closed_fd = -1;
@@ -1945,17 +1978,12 @@ static void stream_open(int fd, const struct cn_open *o) {
   start_ms = o->start_ms > 0 ? o->start_ms : 0;
   start_sub = start_mode ? 0 : start_ms;
   if (start_ms) L("stream starts at %lld ms", start_ms);
-  hold = smp_pause && hold_cfg.set && !memcmp(hold_cfg.token, o->token, sizeof o->token) ? HOLD_WAIT : HOLD_NO;
-  hold_cfg.set = 0;
-  // compressed audio: the AUDIOCFG the renderer sent just before this OPEN (sf_load_message / cn_smp_load put it in
-  // the load message)
-  if (es_cfg.codec && o->audio_rate && !memcmp(es_cfg.token, o->token, sizeof o->token)) es_cur = es_cfg;
-  // HDR and Dolby Vision: sent just before this OPEN and used once, so the same video's next stream plays without them
-  // unless they are sent again. cn_smp_load applies the HDR info after Load.
-  if (hdr_cfg.set && !memcmp(hdr_cfg.token, o->token, sizeof o->token)) hdr_cur = hdr_cfg;
-  memset(&hdr_cfg, 0, sizeof hdr_cfg);
-  if (dovi_cfg.profile && !memcmp(dovi_cfg.token, o->token, sizeof o->token)) dovi_cur = dovi_cfg;
-  memset(&dovi_cfg, 0, sizeof dovi_cfg);
+  if (smp_pause && metadata->hold_set && !memcmp(metadata->hold_token, o->token, sizeof o->token)) {
+    pthread_mutex_lock(&hold_mu);
+    hold = HOLD_WAIT;
+    pthread_mutex_unlock(&hold_mu);
+  }
+  load_metadata(metadata, o);
   es_afeeds = 0;
   es_vol = 100;  // the renderer sends VOLUME right after its OPEN
   vol_reset();
@@ -2087,7 +2115,7 @@ static void stream_open(int fd, const struct cn_open *o) {
 }
 
 static int vfails, afails;
-static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
+static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len, struct stream_metadata *m) {
   static int16_t silence[1600 * 2];
   switch (type) {
     case CN_OPEN:
@@ -2096,7 +2124,7 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
       if (len >= sizeof(struct cn_open)) {
         struct cn_open o;
         memcpy(&o, p, sizeof o);
-        stream_open(fd, &o);
+        stream_open(fd, &o, m);
       }
       break;
     case CN_VIDEO:
@@ -2180,19 +2208,26 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
     case CN_LIVE: live_message(fd, p, len); break;
     case CN_ASK: ask_message(fd, p, len); break;
     case CN_STATE: state_message(fd, p, len); break;
-    case CN_AUDIOCFG: es_audiocfg(p, len); break;
-    case CN_HDR: hdr_message(p, len); break;
-    case CN_DOVI: dovi_message(p, len); break;
+    case CN_AUDIOCFG: capture_audio(m, p, len); break;
+    case CN_HDR:
+      m->hdr.transfer = 0;
+      if (len >= sizeof m->hdr) memcpy(&m->hdr, p, sizeof m->hdr);
+      if (fd == cur_owner) hdr_message(p, len);
+      break;
+    case CN_DOVI:
+      m->dovi.profile = 0;
+      if (len >= sizeof m->dovi) memcpy(&m->dovi, p, sizeof m->dovi);
+      break;
     case CN_PLAY: {
       int32_t on;
       if (len < 20) break;
       memcpy(&on, p + 16, sizeof on);
       if (!on) {
-        memcpy(hold_cfg.token, p, sizeof hold_cfg.token);
-        hold_cfg.set = 1;
+        memcpy(m->hold_token, p, sizeof m->hold_token);
+        m->hold_set = 1;
         break;
       }
-      hold_cfg.set = 0;
+      m->hold_set = 0;
       if (loaded && fd == cur_owner && !memcmp(p, cur_token, 16)) hold_release();
       break;
     }
@@ -2241,6 +2276,7 @@ static struct client {
   int fd;
   unsigned char *buf;
   size_t n, cap;
+  struct stream_metadata metadata;
 } cl[MAXC];
 static void client_drop(struct client *c) {
   lost_remove(c->fd);
@@ -2294,7 +2330,13 @@ static void client_read(struct client *c) {
         return;
       }
       if (c->n - off - sizeof h < h.len) break;
-      on_msg(c->fd, h.type, c->buf + off + sizeof h, h.len);
+      on_msg(c->fd, h.type, c->buf + off + sizeof h, h.len, &c->metadata);
+      if (h.type == CN_OPEN || h.type == CN_CLOSE || h.type == CN_VIDEO || h.type == CN_AUDIO) {
+        c->metadata.hold_set = 0;
+        c->metadata.audio_len = 0;
+        c->metadata.hdr.transfer = 0;
+        c->metadata.dovi.profile = 0;
+      }
       off += sizeof h + h.len;
     }
     memmove(c->buf, c->buf + off, c->n - off);
