@@ -83,3 +83,4 @@ or are no longer needed.
 | `0129-webos-site-user-agent.patch` | TV Tools set the user agent of websites with a declarativeNetRequest rule. |
 | `0130-webos-link-time-optimisation.patch` | The program was linked without optimisation across source files, because Linux's settings for it made it 13 MB bigger. |
 | `0131-webos-close-background-pages-first.patch` | When the TV runs out of memory, run.sh's memory guard closed the largest page, which is often the one in front. |
+| `0132-webos-ndl-playback-control.patch` | A full decoder queue could delay seeks, and the hardware player could stutter after running out of data or drift from the requested playback speed. |

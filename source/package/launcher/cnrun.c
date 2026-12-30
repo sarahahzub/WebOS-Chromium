@@ -87,7 +87,10 @@ enum {
   CN_STATE = 18,
   CN_ASK = 19,
   CN_BUSY = 20,
-  CN_FREE = 21
+  CN_FREE = 21,
+  CN_PLAY_RATE = 32,
+  CN_RATE_RESULT = 33,
+  CN_RECOVER = 34  // cn_rate: pause for refill (0), resume (1)
 };
 struct cn_hdr {
   uint32_t type, len;
@@ -439,6 +442,23 @@ static long long smp_pts_scale = 1;
 static long long start_ms, start_sub;
 static int start_mode = 1;  // 0 off, 1 on, 2 plain
 static long long start_ns(void) { return start_mode == 1 ? start_ms * 1000000 : 0; }
+struct cn_rate {
+  uint64_t token[2];
+  uint32_t epoch, id, desired, applied;
+};
+_Static_assert(sizeof(struct cn_rate) == 32, "media rate message");
+_Static_assert(sizeof(struct cn_open) == 40, "media open message");
+
+// Only the socket thread mutates this state. A seek creates a new OPEN epoch.
+static struct {
+  uint32_t epoch, applied;
+  struct cn_rate pending;
+  int attempts, refill_paused, hardware_rate;
+  long long next, deadline;
+} playback_rate;
+
+static int rate_enabled, refill_enabled;
+static _Bool (*smp_setrate)(void *, const char *), (*smp_ready)(void *);
 static void *smp_self;  // NDL's player object while the current stream runs on BUFFERSTREAM (for setVolume)
 
 // ---- LG's player library (libplayerAPIs) ----
@@ -682,9 +702,12 @@ static int hold;        // HOLD_* of the current stream
 static void *hold_obj;  // its player object
 static _Bool (*smp_pause)(void *), (*smp_play)(void *);
 static void es_apply_volume(const char *why) { smp_volume(es_obj, hold ? 0 : es_vol, why); }
+static int pause_symbols(void) {
+  return player_sym((void **)&smp_pause, "_ZN17StarfishMediaAPIs5PauseEv") &&
+         player_sym((void **)&smp_play, "_ZN17StarfishMediaAPIs4PlayEv");
+}
 static int hold_setup(const char *opts) {
-  int ok = !strstr(opts, "hold=off") && player_sym((void **)&smp_pause, "_ZN17StarfishMediaAPIs5PauseEv") &&
-           player_sym((void **)&smp_play, "_ZN17StarfishMediaAPIs4PlayEv");
+  int ok = !strstr(opts, "hold=off") && pause_symbols();
   if (ok) player_sym((void **)&smp_setvol, "_ZN17StarfishMediaAPIs9setVolumeEPKc");
   L("paused videos: %s", ok ? "LG's player is paused at the wanted frame" : "not held");
   if (ok) setenv("CN_NDL_HOLD", "1", 1);
@@ -968,9 +991,11 @@ static char *smp_buffer_payload(const char *in) {
       "\"restartStreaming\":false,\"bufferingCtrInfo\":{\"bufferMaxLevel\":0,\"bufferMinLevel\":0,\"preBufferByte\":0,"
       "\"qBufferLevelAudio\":0,\"qBufferLevelVideo\":0,\"srcBufferLevelAudio\":{\"minimum\":1,\"maximum\":1048576},"
       "\"srcBufferLevelVideo\":{\"minimum\":1,\"maximum\":8388608}}},"
-      "\"needAudio\":false,\"queryPosition\":false,"
+      "%s\"needAudio\":false,\"queryPosition\":false,"
       "\"adaptiveStreaming\":{\"audioOnly\":false,\"maxWidth\":%d,\"maxHeight\":%d,\"maxFrameRate\":60}}}]}",
-      app, win, dovi, vcodec, aud, start_ns(), pcm, w, h);
+      app, win, dovi, vcodec, aud, start_ns(), pcm,
+      playback_rate.hardware_rate ? "\"seekMode\":\"keep-rate\",\"transmission\":{\"trickType\":\"client-side\"}," : "",
+      w, h);
   return out;
 }
 _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, const char *)) {
@@ -1014,7 +1039,7 @@ _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, co
 // Stop retrying when the renderer closes the stream. Waiting without POLLIN
 // keeps queued media from waking a live connection before the retry interval.
 static int feed_peer_gone(int fd, int timeout_ms) {
-  struct pollfd peer = { .fd = fd, .events = POLLHUP | POLLERR };
+  struct pollfd peer = {.fd = fd, .events = POLLHUP | POLLERR};
   return poll(&peer, 1, timeout_ms) > 0 && (peer.revents & (POLLHUP | POLLERR | POLLNVAL));
 }
 
@@ -1725,7 +1750,131 @@ static void hdr_message(const unsigned char *p, uint32_t len) {
     hdr_apply(smp_self, "change");
   }
 }
+static void rate_result(int fd, struct cn_rate request, uint32_t applied) {
+  struct {
+    struct cn_hdr header;
+    struct cn_rate body;
+    int64_t applied_ms;
+  } reply = {{CN_RATE_RESULT, sizeof request + sizeof(int64_t)}, request, 0};
+  _Static_assert(sizeof reply == 48, "media rate reply");
+  reply.body.applied = applied;
+  reply.applied_ms = mono_ms();
+  L("ndl control epoch=%u id=%u desired=%u applied=%u", request.epoch, request.id, request.desired, applied);
+  ssize_t n;
+  do {
+    n = send(fd, &reply, sizeof reply, MSG_NOSIGNAL | MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  // A truncated reply leaves the stream out of frame. Force the reader to see EOF.
+  if (n != (ssize_t)sizeof reply) shutdown(fd, SHUT_RDWR);
+}
+static void rate_finish(uint32_t applied) {
+  struct cn_rate q = playback_rate.pending;
+  playback_rate.pending.id = 0;
+  if (applied) playback_rate.applied = applied;
+  if (cur_owner >= 0) rate_result(cur_owner, q, applied);
+}
+static void rate_reset(void) {
+  if (playback_rate.pending.id) rate_finish(0);
+  memset(&playback_rate, 0, sizeof playback_rate);
+  playback_rate.applied = 1000;
+}
+static void load_watch(void);
+static int control_available(void) {
+  if (!loaded || !smp_self || !smp_ready || live) return 0;
+  pthread_mutex_lock(&hold_mu);
+  int held = hold != HOLD_NO;
+  pthread_mutex_unlock(&hold_mu);
+  return !held;
+}
+static int rate_available(void) {
+  return playback_rate.hardware_rate && smp_setrate && !playback_rate.refill_paused && control_available();
+}
+static void rate_tick(void) {
+  if (!playback_rate.pending.id) return;
+  // A load error must report NOHW before stream_close cancels the rate request.
+  load_watch();
+  if (!playback_rate.pending.id) return;
+  long long now = mono_ms();
+  if (now < playback_rate.next) return;
+  // A single BufferFull retry loop can occupy the socket thread for 2 s.
+  // Allow one late readiness check, leaving time for retries before the
+  // renderer gives up at 5 s. A player still loading gets no extra wait.
+  int expired = now >= playback_rate.deadline;
+  if (!rate_available() || feed_peer_gone(cur_owner, 0) ||
+      (expired && (playback_rate.attempts || now - playback_rate.deadline >= 2000))) {
+    rate_finish(0);
+    return;
+  }
+  if (!smp_ready(smp_self)) {
+    if (expired)
+      rate_finish(0);
+    else
+      playback_rate.next = now + 50;
+    return;
+  }
+  uint32_t desired = playback_rate.pending.desired;
+  char json[64];
+  snprintf(json, sizeof json, "{\"playRate\":%u.%03u,\"audioOutput\":true}", desired / 1000, desired % 1000);
+  if (!playback_rate.attempts) playback_rate.deadline = now + 500;
+  if (smp_setrate(smp_self, json))
+    rate_finish(desired);
+  else if (++playback_rate.attempts >= 5)
+    rate_finish(0);
+  else
+    playback_rate.next = now + 100;
+}
+static int rate_wait(int timeout) {
+  if (!playback_rate.pending.id) return timeout;
+  long long left = playback_rate.next - mono_ms();
+  return left <= 0 ? 0 : left < timeout ? (int)left : timeout;
+}
+// Pause only a loaded player. After a successful pause, allow Play even if
+// readiness changed. Resume without reapplying the playback rate.
+static void recover_message(int fd, struct cn_rate q) {
+  if (!refill_enabled || !smp_pause || !smp_play || q.desired > 1 || !control_available()) {
+    rate_result(fd, q, !q.desired);
+    return;
+  }
+  int pause = !q.desired;
+  if (pause != playback_rate.refill_paused && (!pause || smp_ready(smp_self))) {
+    if (pause ? smp_pause(smp_self) : smp_play(smp_self)) playback_rate.refill_paused = pause;
+  }
+  rate_result(fd, q, !playback_rate.refill_paused);
+}
+static void rate_message(int fd, uint32_t type, const unsigned char *p, uint32_t len) {
+  struct cn_rate q;
+  if (len != sizeof q) {
+    shutdown(fd, SHUT_RDWR);
+    return;
+  }
+  memcpy(&q, p, sizeof q);
+  load_watch();
+  if (fd != cur_owner || !q.epoch || q.epoch != playback_rate.epoch || !q.id || q.applied ||
+      memcmp(q.token, cur_token, sizeof q.token) || playback_rate.pending.id) {
+    rate_result(fd, q, type == CN_RECOVER && !q.desired);
+    return;
+  }
+  if (type == CN_RECOVER) {
+    recover_message(fd, q);
+    return;
+  }
+  if (q.desired < 250 || q.desired > 2000 || !rate_available()) {
+    rate_result(fd, q, 0);
+    return;
+  }
+  if (q.desired == playback_rate.applied) {
+    rate_result(fd, q, playback_rate.applied);
+    return;
+  }
+  playback_rate.pending = q;
+  playback_rate.attempts = 0;
+  playback_rate.next = mono_ms();
+  playback_rate.deadline = playback_rate.next + 2000;
+  rate_tick();
+}
+
 static void stream_close(const char *why) {
+  rate_reset();
   hold_end();
   // compressed audio state belongs to the stream; NDL frees its player object at unload
   load_failed = 0;
@@ -1959,7 +2108,11 @@ static void load_metadata(const struct stream_metadata *m, const struct cn_open 
   if (dovi_cfg.profile) dovi_cur = dovi_cfg;
 }
 
-static void stream_open(int fd, const struct cn_open *o, const struct stream_metadata *metadata) {
+static void stream_open(int fd,
+                        const struct cn_open *o,
+                        const struct stream_metadata *metadata,
+                        uint32_t epoch,
+                        uint32_t flags) {
   if (live_cfg.busy && !memcmp(live_cfg.token, o->token, sizeof o->token)) return;  // patch 0108: refused
   lost_remove(fd);
   closed_fd = -1;
@@ -1969,6 +2122,8 @@ static void stream_open(int fd, const struct cn_open *o, const struct stream_met
   }
   lost_tell(CN_BUSY);
   stream_close("reopen");
+  playback_rate.epoch = epoch;
+  playback_rate.hardware_rate = rate_enabled && epoch && (flags & 1);
   cur_playing = cur_played = 0;
   if (!ndl_ok) return;
   live = live_cfg.set && !memcmp(live_cfg.token, o->token, sizeof o->token);
@@ -2131,7 +2286,15 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len, struct
       if (len >= sizeof(struct cn_open)) {
         struct cn_open o;
         memcpy(&o, p, sizeof o);
-        stream_open(fd, &o, m);
+        uint32_t epoch = 0, flags = 0;
+        if (rate_enabled && len == sizeof o + sizeof epoch) {
+          memcpy(&epoch, p + sizeof o, sizeof epoch);
+          flags = 1;  // Original rate-only OPEN.
+        } else if ((rate_enabled || refill_enabled) && len == sizeof o + sizeof epoch + sizeof flags) {
+          memcpy(&epoch, p + sizeof o, sizeof epoch);
+          memcpy(&flags, p + sizeof o + sizeof epoch, sizeof flags);
+        }
+        stream_open(fd, &o, m, epoch, flags);
       }
       break;
     case CN_VIDEO:
@@ -2225,6 +2388,8 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len, struct
       m->dovi.profile = 0;
       if (len >= sizeof m->dovi) memcpy(&m->dovi, p, sizeof m->dovi);
       break;
+    case CN_PLAY_RATE:
+    case CN_RECOVER: rate_message(fd, type, p, len); break;
     case CN_PLAY: {
       int32_t on;
       if (len < 20) break;
@@ -2338,6 +2503,7 @@ static void client_read(struct client *c) {
       }
       if (c->n - off - sizeof h < h.len) break;
       on_msg(c->fd, h.type, c->buf + off + sizeof h, h.len, &c->metadata);
+      if (playback_rate.pending.id) rate_tick();  // A busy socket may never reach poll().
       if (h.type == CN_OPEN || h.type == CN_CLOSE || h.type == CN_VIDEO || h.type == CN_AUDIO) {
         c->metadata.hold_set = 0;
         c->metadata.audio_len = 0;
@@ -3661,6 +3827,21 @@ static void setup_player(const char *opts, int sf_found) {
   int buffered = sf_mode != SF_OFF || (ndl_mode == 2 && smp_buffer && smp_has_feed());
   if (buffered && start_mode == 1) hold_setup(opts);
   if (buffered) setenv("CN_MEDIA_BUFFERED", "1", 1);
+  const char *override = getenv("CN_NDL_RATE");
+  const char *refill = getenv("CN_NDL_REFILL");
+  int control = buffered && ndl_mode == 2 && sf_mode == SF_OFF &&
+                player_sym((void **)&smp_ready, "_ZN17StarfishMediaAPIs15isLoadCompletedEv");
+  rate_enabled = control && !opt_word(opts, "ndl-rate=off") && (!override || strcmp(override, "0")) &&
+                 player_sym((void **)&smp_setrate, "_ZN17StarfishMediaAPIs11SetPlayRateEPKc");
+  refill_enabled = control && !opt_word(opts, "ndl-refill=off") && (!refill || strcmp(refill, "0")) && pause_symbols();
+  if (refill_enabled)
+    setenv("CN_NDL_REFILL", "1", 1);
+  else
+    unsetenv("CN_NDL_REFILL");
+  if (rate_enabled)
+    setenv("CN_NDL_RATE", "1", 1);
+  else
+    unsetenv("CN_NDL_RATE");
   // patch 0108: live video needs NDL API 2's own player (webOS 5+)
   if (ndl_mode == 2 && sf_mode == SF_OFF && !strstr(opts, "live=off"))
     setenv("CN_MEDIA_LIVE", "1", 1);
@@ -3826,7 +4007,7 @@ static void serve(int ls) {
       pf[n].events = POLLIN;
       cmap[n++] = i;
     }
-  int r = poll(pf, n, vol_wait());
+  int r = poll(pf, n, rate_wait(vol_wait()));
   if (r < 0) return;
   vol_answer();
   sf_watch();
@@ -3863,6 +4044,7 @@ static void serve(int ls) {
       client_read(&cl[cmap[k]]);
     }
   }
+  rate_tick();
 }
 
 // Keeps Chrome's last words after an early end: the next start truncates browser.log and media.log, so they also go to
@@ -3969,6 +4151,8 @@ int main(int argc, char **argv) {
   if (ls < 0) {
     unsetenv("CN_MEDIA_LIVE");
     unsetenv("CN_MEDIA_SOCK");
+    unsetenv("CN_NDL_RATE");
+    unsetenv("CN_NDL_REFILL");
     ndl_mode = 0;
   } else {
     setup_player(opts, sf_found);

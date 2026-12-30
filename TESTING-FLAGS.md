@@ -42,6 +42,8 @@ To turn all flags off, delete the file and reopen the browser:
 | `stats=on` | Collect Chrome's internal statistics, for `chrome://histograms`. |
 | `storage=separate` | The storage service in its own process, as in 1.1.28 and older. |
 | `maintenance=classic` | TV Tools wakes every 30 seconds for its memory check, as in 1.1.28 and older. |
+| `ndl-rate=off` | Use the browser's software speed control even when the TV supports hardware playback rates. |
+| `ndl-refill=off` | Skip the hardware pause and resume when a video runs out of buffered data. |
 | `smp=ndl` | webOS 3.9 and 4: hardware video through LG's older NDL player instead of the buffered player. |
 | `hwvideo=on` | webOS 3: use LG's player again after it failed once and was turned off. |
 | `esaudio=off` | webOS 5 and newer: a video's AAC or Opus sound is decoded by the browser and sent to the TV as PCM, as in 1.1.7 and older, instead of going to the TV's own decoder. `esaudio=aac` does this for Opus only. |
