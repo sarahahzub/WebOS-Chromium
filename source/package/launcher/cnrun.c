@@ -1011,6 +1011,13 @@ _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, co
   return r;
 }
 
+// Stop retrying when the renderer closes the stream. Waiting without POLLIN
+// keeps queued media from waking a live connection before the retry interval.
+static int feed_peer_gone(int fd, int timeout_ms) {
+  struct pollfd peer = { .fd = fd, .events = POLLHUP | POLLERR };
+  return poll(&peer, 1, timeout_ms) > 0 && (peer.revents & (POLLHUP | POLLERR | POLLNVAL));
+}
+
 // StarfishMediaAPIs::Feed returns a std::string: on 32-bit ARM the caller passes the return slot first, then `this`.
 // Exported like Load above, so NDL's per-frame Feed lands here: it logs the first feeds of a stream and, for
 // BUFFERSTREAM, scales "pts" (ms from NDL) to ns.
@@ -1044,7 +1051,7 @@ void cn_smp_feed(void *ret, void *self, const char *payload) {
   // smears the picture). Wait and send the same frame again (up to 2 s); the launcher stops reading the socket
   // meanwhile, so the renderer waits too.
   for (int i = 0; smp_pts_scale != 1 && res && strstr(res, "BufferFull") && i < 400; i++) {
-    usleep(5000);
+    if (feed_peer_gone(self == smp_self ? cur_owner : -1, 5)) break;
     vol_answer();
     // destroy the old result by hand before constructing the next one in the same slot: a std::string on 32-bit
     // libstdc++ is {char *p; size_t n; char local[16]}, and p points at local unless the text is longer than 15
@@ -1616,7 +1623,7 @@ static void sf_send(int video, const void *p, unsigned int n, long long pts_ms) 
   // a full queue: wait and send the same unit again (up to 2 s); the socket is not read meanwhile, so the renderer
   // waits too (as cn_smp_feed does on webOS 5+)
   for (int i = 0; strstr(res, "BufferFull") && i < 400 && !(sf_guard && (sf_err || sf_late())); i++) {
-    usleep(5000);
+    if (feed_peer_gone(cur_owner, 5)) break;
     vol_answer();
     sf_call_feed(api, json, res, sizeof res);
   }
