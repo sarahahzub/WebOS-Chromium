@@ -354,7 +354,15 @@ static long long mono_ms(void) {
 static void send_msg(int fd, const void *m, size_t n) {
   uint32_t type;
   memcpy(&type, m, sizeof type);
-  if (send(fd, m, n, MSG_NOSIGNAL | MSG_DONTWAIT) != (ssize_t)n) L("message %u: %s", type, strerror(errno));
+  ssize_t sent;
+  do {
+    sent = send(fd, m, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+  } while (sent < 0 && errno == EINTR);
+  if (sent != (ssize_t)n) {
+    L("message %u: %s", type, strerror(errno));
+    // Partial messages break framing. Never silently lose a close acknowledgement.
+    if (sent >= 0 || type == CN_CLOSE || type == CN_RATE_RESULT) shutdown(fd, SHUT_RDWR);
+  }
 }
 static void tell(int fd, uint32_t type) {
   struct cn_hdr h = {type, 0};
@@ -1760,12 +1768,7 @@ static void rate_result(int fd, struct cn_rate request, uint32_t applied) {
   reply.body.applied = applied;
   reply.applied_ms = mono_ms();
   L("ndl control epoch=%u id=%u desired=%u applied=%u", request.epoch, request.id, request.desired, applied);
-  ssize_t n;
-  do {
-    n = send(fd, &reply, sizeof reply, MSG_NOSIGNAL | MSG_DONTWAIT);
-  } while (n < 0 && errno == EINTR);
-  // A truncated reply leaves the stream out of frame. Force the reader to see EOF.
-  if (n != (ssize_t)sizeof reply) shutdown(fd, SHUT_RDWR);
+  send_msg(fd, &reply, sizeof reply);
 }
 static void rate_finish(uint32_t applied) {
   struct cn_rate q = playback_rate.pending;
@@ -2362,6 +2365,11 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len, struct
         stream_close("close");
         closed_fd = fd;
       }  // a seek, or the end (client_drop)
+      if (len == 16 + sizeof(uint32_t)) {
+        // Order old ownership notifications before the next ASK or OPEN.
+        lost_remove(fd);
+        tell(fd, CN_CLOSE);
+      }
       break;
     case CN_SRC: {
       struct {
@@ -3827,11 +3835,14 @@ static void setup_player(const char *opts, int sf_found) {
   int buffered = sf_mode != SF_OFF || (ndl_mode == 2 && smp_buffer && smp_has_feed());
   if (buffered && start_mode == 1) hold_setup(opts);
   if (buffered) setenv("CN_MEDIA_BUFFERED", "1", 1);
+  setenv("CN_NDL_CLOSE_ACK", "1", 1);
   const char *override = getenv("CN_NDL_RATE");
   const char *refill = getenv("CN_NDL_REFILL");
   int control = buffered && ndl_mode == 2 && sf_mode == SF_OFF &&
                 player_sym((void **)&smp_ready, "_ZN17StarfishMediaAPIs15isLoadCompletedEv");
-  rate_enabled = control && !opt_word(opts, "ndl-rate=off") && (!override || strcmp(override, "0")) &&
+  // Keep the stock 1x load options unless hardware speed was requested.
+  int want_rate = override ? !strcmp(override, "1") : opt_word(opts, "ndl-rate=on");
+  rate_enabled = control && want_rate && !opt_word(opts, "ndl-rate=off") &&
                  player_sym((void **)&smp_setrate, "_ZN17StarfishMediaAPIs11SetPlayRateEPKc");
   refill_enabled = control && !opt_word(opts, "ndl-refill=off") && (!refill || strcmp(refill, "0")) && pause_symbols();
   if (refill_enabled)
