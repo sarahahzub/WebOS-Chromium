@@ -1,0 +1,1563 @@
+# why: A full decoder queue can block the renderer during a seek. Keep socket writes
+# bounded and process launcher replies before feeding more frames. On players with
+# Starfish rate control, follow the confirmed hardware speed. Pause a starving
+# player until data returns so the audio and video clocks resume together.
+diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/renderer/media/cn_ndl_renderer.cc
+--- a/src/content/renderer/media/cn_ndl_renderer.cc
++++ b/src/content/renderer/media/cn_ndl_renderer.cc
+@@ -18,6 +18,7 @@
+
+ #include <sys/socket.h>
+ #include <sys/uio.h>
++#include <time.h>
+ #include <sys/un.h>
+ #include <unistd.h>
+
+@@ -286,6 +287,9 @@
+ // a stream. On webOS 3 and 4 hardware video then stays off: g_cn_hw_failed is
+ // set, and renderers created after that use Chromium's software renderer.
+ constexpr uint32_t kNohw = 9;
++constexpr uint32_t kFeedStall = 35;
++constexpr uint32_t kHoldPending = 40;
++enum : uint32_t { kVideoFed = 36, kAudioFed, kVideoFull, kAudioFull };
+ // The launcher sends LOST (type 16, zero length) when another video has taken
+ // the TV's only decoder from this one.
+ constexpr uint32_t kLost = 16;
+@@ -296,6 +300,20 @@
+ // The video that took the decoder from this one has stopped (zero length).
+ // kBusy takes it back: it plays again, or another one has the decoder.
+ constexpr uint32_t kFree = 21;
++
++// chromium-native (patch 0132): only playback control replies have a body.
++enum : uint32_t { kPlayRate = 32, kRateResult = 33, kRecover = 34 };
++struct RateCommand {
++  uint64_t token[2];
++  uint32_t epoch, id, desired, applied;  // Speeds in thousandths.
++};
++struct LauncherReply {
++  uint32_t type, length;
++  RateCommand rate;
++  int64_t applied_ms;  // CLOCK_MONOTONIC at the launcher.
++};
++static_assert(sizeof(Open) == 40 && sizeof(RateCommand) == 32 &&
++              sizeof(LauncherReply) == 48);
+ struct State {
+   uint64_t token[2];
+   int32_t playing, played;
+@@ -335,9 +353,9 @@
+   return std::abs(rate - 1.0) < 0.11 ? 1.0 : rate;
+ }
+
+-// The page's clock. It runs with the wall clock while the video plays, but
+-// never more than kMaxAhead past the newest frame the demuxer has given:
+-// without data it stands still, and it goes on from there when data arrives.
++// The page clock advances up to the video limit. Buffered sound can extend
++// that limit through a brief gap in video. After a stall the clock resumes
++// at the last playable position.
+ // media::Renderer::GetMediaTime() may be called on any thread, hence the lock.
+ class MediaClock {
+  public:
+@@ -346,7 +364,9 @@
+     base::AutoLock hold(lock_);
+     ChangeSpeed();
+     started_ = true;
++    published_ = t;
+     limit_ = t;
++    video_gap_ = {};
+     Set(t);
+   }
+   void Stop() {
+@@ -354,9 +374,13 @@
+     Set(NowLocked());
+     started_ = false;
+   }
+-  void SetPlaying(bool playing) {
++  void SetPlaying(bool playing, base::TimeDelta elapsed = {}) {
+     base::AutoLock hold(lock_);
+     Set(NowLocked());
++    if (playing && !playing_) {
++      wall_ = wall_ - elapsed;
++      playing_since_ = wall_;
++    }
+     playing_ = playing;
+   }
+   // The media plays at `speed` from the media time `from` on.
+@@ -369,6 +393,32 @@
+       ChangeSpeed();
+     }
+   }
++  // The hardware changed speed before its reply reached the media thread.
++  // Never replay elapsed time beyond a stall or across a pause.
++  // Return the same correction for the hardware PTS origin. A reply
++  // received during a hold must not advance one timeline without the other.
++  base::TimeDelta ConfirmSpeed(double speed, base::TimeDelta delay) {
++    base::AutoLock hold(lock_);
++    // Correct the old rate before clamping. A late slowdown can otherwise
++    // look like starvation while LG still has playable frames.
++    const auto t = RunningTimeLocked();
++    base::TimeDelta correction;
++    if (started_ && playing_) {
++      delay = std::min(delay, base::TimeTicks::Now() - playing_since_);
++      correction = delay * (speed - speed_);
++    }
++    Set(std::min(limit_, t + correction));
++    next_speed_ = speed;
++    ChangeSpeed();
++    return correction;
++  }
++  // Internal scheduling needs the corrected time immediately. The position
++  // exposed to the page may only go backwards on a seek.
++  base::TimeDelta PublishedTime() {
++    base::AutoLock hold(lock_);
++    published_ = std::max(published_, NowLocked());
++    return published_;
++  }
+   // Whether a change of the speed lies ahead.
+   bool WillChange() {
+     base::AutoLock hold(lock_);
+@@ -380,13 +430,42 @@
+     NowLocked();
+     return t < change_at_ ? speed_ : next_speed_;
+   }
+-  // The demuxer has given a frame for the time `t`.
+-  void HasDataUntil(base::TimeDelta t) {
++  // Unknown durations need some headroom. A known last frame must not
++  // advance currentTime past its end while the next read is pending.
++  void HasDataUntil(base::TimeDelta t, base::TimeDelta duration = {}) {
+     base::AutoLock hold(lock_);
+     Set(NowLocked());
+-    limit_ = std::max(limit_, t + kMaxAhead);
++    if (!duration.is_positive() || duration.is_max())
++      duration = base::Milliseconds(300);
++    // Frames arriving entirely behind playback do not end underflow.
++    const auto end = t + duration;
++    if (end > media_)
++      video_gap_ = {};
++    limit_ = std::max(limit_, end);
+   }
+   void HasAllData() { HasDataUntil(base::TimeDelta::Max()); }
++  // Match RendererImpl's video underflow grace while sound is available.
++  void FollowAudio(base::TimeDelta audio_end, base::TimeDelta video_end) {
++    base::AutoLock hold(lock_);
++    const auto now = NowLocked();
++    if (audio_end <= now)
++      return;
++    // After a rate change only the remaining wall time scales with speed.
++    auto until = std::min(audio_end, video_end);
++    if (now >= video_end) {
++      const auto wall = base::TimeTicks::Now();
++      if (video_gap_.is_null())
++        video_gap_ = wall - (now - video_end) / speed_;
++      const auto left = base::Seconds(3) - (wall - video_gap_);
++      until = std::min(audio_end, now + std::max(left, base::TimeDelta()) * speed_);
++    } else if (until <= limit_) {
++      return;
++    }
++    if (until != limit_) {
++      Set(now);
++      limit_ = until;
++    }
++  }
+   base::TimeDelta Now() {
+     base::AutoLock hold(lock_);
+     return NowLocked();
+@@ -400,24 +479,27 @@
+     }
+     return (change_at_ - now) / speed_ + (t - change_at_) / next_speed_;
+   }
+-  // Whether the clock stands still for lack of data.
+-  bool Waits() {
++  // Data availability is independent of whether the page has paused.
++  bool AtLimit() {
+     base::AutoLock hold(lock_);
+-    return started_ && playing_ && NowLocked() >= limit_;
++    return started_ && NowLocked() >= limit_;
+   }
+
+  private:
+-  static constexpr base::TimeDelta kMaxAhead = base::Milliseconds(300);
+-
+   void Set(base::TimeDelta media) EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+     media_ = media;
+     wall_ = base::TimeTicks::Now();
++    if (media_ >= limit_)
++      playing_since_ = wall_;
+   }
+   void ChangeSpeed() EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+     speed_ = next_speed_;
+     change_at_ = base::TimeDelta::Max();
+   }
+   base::TimeDelta NowLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_) {
++    return std::min(limit_, RunningTimeLocked());
++  }
++  base::TimeDelta RunningTimeLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+     if (!started_ || !playing_) {
+       return media_;
+     }
+@@ -429,12 +511,7 @@
+       ChangeSpeed();
+       t = media_ + (wall - wall_) * speed_;
+     }
+-    if (t < limit_) {
+-      return t;
+-    }
+-    media_ = limit_;
+-    wall_ = wall;
+-    return media_;
++    return t;
+   }
+
+   base::Lock lock_;
+@@ -447,6 +524,9 @@
+   base::TimeDelta media_ GUARDED_BY(lock_);  // the media time at `wall_`
+   base::TimeTicks wall_ GUARDED_BY(lock_);
+   base::TimeDelta limit_ GUARDED_BY(lock_);
++  base::TimeDelta published_ GUARDED_BY(lock_);
++  base::TimeTicks playing_since_ GUARDED_BY(lock_);
++  base::TimeTicks video_gap_ GUARDED_BY(lock_);
+ };
+
+ class CnNdlRenderer : public media::Renderer {
+@@ -455,22 +535,19 @@
+                 scoped_refptr<base::SequencedTaskRunner> task_runner,
+                 media::VideoRendererSink* sink,
+                 media::MediaLog* media_log,
+-                scoped_refptr<CnNdlRendererFactory::PcmOnly> pcm_only)
++                scoped_refptr<CnNdlRendererFactory::SharedState> state)
+       : fallback_(std::move(fallback)),
+         task_runner_(std::move(task_runner)),
+         sink_(sink),
+         media_log_(media_log),
+-        pcm_only_(std::move(pcm_only)),
++        state_(std::move(state)),
+         token_(base::UnguessableToken::Create()),
+         lead_(base::Milliseconds(EnvInt("CN_NDL_LEAD_MS", 150))),
+         audio_lead_(base::Milliseconds(
+             EnvInt("CN_NDL_AUDIO_LEAD_MS", BufferedPlayer() ? 500 : 150))) {}
+
+   ~CnNdlRenderer() override {
+-    if (fd_ >= 0) {
+-      SendClose();
+-      close(fd_);
+-    }
++    CloseTransport();
+   }
+
+   void Initialize(media::MediaResource* resource,
+@@ -497,7 +574,7 @@
+     }
+     audio_config_ = audio_->audio_decoder_config();
+     const bool dolby = IsDolby(audio_config_.codec());
+-    if ((dolby || !pcm_only_->data) && UseEsAudio()) {
++    if ((dolby || !state_->data.pcm_only) && UseEsAudio()) {
+       LOG(ERROR) << "cn-ndl: audio "
+                  << media::GetCodecName(audio_config_.codec())
+                  << " to the TV's decoder, "
+@@ -565,6 +642,7 @@
+       fallback_->Flush(std::move(cb));
+       return;
+     }
++    ResetCommands();
+     ++gen_;
+     started_ = false;
+     clock_.Stop();
+@@ -575,8 +653,8 @@
+     stretcher_.reset();
+     audio_anchored_ = false;
+     video_eos_ = audio_eos_ = ended_ = false;
+-    sent_first_video_ = false;
+-    SendClose();
++    sent_pts_.clear();
++    FlushTransport();
+     if (have_enough_) {
+       have_enough_ = false;
+       client_->OnBufferingStateChange(media::BUFFERING_HAVE_NOTHING,
+@@ -594,6 +672,12 @@
+   void StartPlayingFrom(base::TimeDelta t) override {
+     if (fallback_mode_) {
+       fallback_->StartPlayingFrom(t);
++      return;
++    }
++    if (transport_failed_)
++      return;
++    if (fd_ < 0 && !Connect()) {
++      TransportError();
+       return;
+     }
+     if (audio_changed_ && !TakeAudioConfig()) {
+@@ -607,35 +691,40 @@
+     starved_at_ = base::TimeTicks();
+     clock_.Start(t);
+     open_wall_ = base::TimeTicks::Now();
+-    last_video_ts_ = last_audio_end_ = t;
++    last_video_end_ = last_video_ts_ = last_audio_end_ = t;
+     AskOrOpen(std::min<base::TimeDelta>(t, base::Seconds(60)));
+     RequestVideo();
+     Pump();
+-    if (!ticking_) {
+-      ticking_ = true;
+-      task_runner_->PostDelayedTask(
+-          FROM_HERE, base::BindOnce(&CnNdlRenderer::Tick, weak_.GetWeakPtr()),
+-          base::Milliseconds(10));
+-    }
++    if (!ticking_)
++      ScheduleTick();
+   }
+
+   void SetPlaybackRate(double rate) override {
++    if (transport_failed_)
++      return;
+     if (fallback_mode_) {
+       fallback_->SetPlaybackRate(rate);
+       return;
+     }
+     if (rate > 0) {
++      if (hardware_rate_ && (rate < 0.25 || rate > 2.0)) {
++        FailRate();
++        return;
++      }
+       wanted_speed_ = PlaybackSpeed(rate);
+-      if (wanted_speed_ != 1.0 && es_audio_ && !drop_audio_) {
++      if (!hardware_rate_ && wanted_speed_ != 1.0 && es_audio_ &&
++          !drop_audio_) {
+         if (IsDolby(audio_config_.codec())) {
+           wanted_speed_ = 1.0;  // nothing here decodes it
+         } else {
+-          pcm_only_->data = true;
++          state_->data.pcm_only = true;
+           Restart();
+           return;
+         }
+       }
+-      UpdateSpeed();
++      if (!hardware_rate_) {
++        UpdateSpeed();
++      }
+       played_ = true;
+       if (started_ && asking_) {
+         OpenNow();
+@@ -648,14 +737,37 @@
+       Restart();
+       return;
+     }
++    if (playing_ && rate == 0 && started_) {
++      // STATE(paused) follows recovery PLAY on the same socket. Keep
++      // the frozen time origin until the page and decoder both resume.
++      if (hold_ && !refill_since_.is_null() && pending_rate_ &&
++          pending_rate_->desired == 1) {
++        prime_.user_hold = true;
++        wall_runs_ = false;
++        held_elapsed_ = refill_since_ - open_wall_;
++      } else {
++        held_elapsed_ = base::TimeTicks::Now() - open_wall_;
++        // HOLD_PENDING can arrive after Play even at constant speed.
++        // Freeze packet time on STATE, leaving held_ for confirmed holds.
++        if (hold_ && !asking_ && !lost_ && refill_since_.is_null()) {
++          wall_runs_ = false;
++          if (pending_rate_)
++            rate_interrupted_ = true;
++        }
++      }
++    }
+     playing_ = rate > 0;
+-    clock_.SetPlaying(playing_);
+-    if (playing_ && !wall_runs_) {  // The first play of this stream
++    if (!playing_) {
++      stable_from_.reset();
++      prime_.ready_since = base::TimeTicks();
++    }
++    clock_.SetPlaying(playing_ && !waiting_for_audio_ && refill_since_.is_null());
++    if (playing_ && !wall_runs_ && !prime_.user_hold) {
+       wall_runs_ = true;
++      if (hold_)
++        open_wall_ = base::TimeTicks::Now() - held_elapsed_;
+       if (held_) {
+         held_ = false;
+-        open_wall_ =
+-            base::TimeTicks::Now();  // LG's timeline stood still until now
+         SendPlay(1);
+       }
+     }
+@@ -665,7 +777,12 @@
+     audio_anchored_ =
+         false;  // resumes at a new place on LG's timeline (AudioPtsMs)
+     if (started_) {
+-      SendState(kState);
++      // A quick Play must not release the user pause before we can feed.
++      if (!playing_ || !prime_.user_hold)
++        SendState(kState);
++      if (hardware_rate_) {
++        UpdateSpeed();
++      }
+     }
+   }
+
+@@ -683,7 +800,7 @@
+   }
+
+   base::TimeDelta GetMediaTime() override {
+-    return fallback_mode_ ? fallback_->GetMediaTime() : clock_.Now();
++    return fallback_mode_ ? fallback_->GetMediaTime() : clock_.PublishedTime();
+   }
+
+   void OnTracksChanged(media::DemuxerStream::Type type,
+@@ -797,9 +914,291 @@
+     return true;
+   }
+
+-  // A new speed counts from the end of what LG's player already has. A further
+-  // change waits until that one is reached.
++  // A buffer pause belongs to this decoder opening, never to the page.
++  void ResetCommands() {
++    stable_from_.reset();
++    pending_rate_.reset();
++    if (waiting_for_audio_ || !refill_since_.is_null()) {
++      waiting_for_audio_ = false;
++      refill_since_ = base::TimeTicks();
++      clock_.SetPlaying(playing_);
++    }
++    prime_ = {};
++    refill_armed_ = false;
++    refill_audio_end_.reset();
++  }
++
++  void FinishRefill(bool resumed, base::TimeDelta delay) {
++    if (resumed) {
++      if (prime_.has_video)
++        refill_armed_ = true;
++      // Remove only the interval for which LG was stopped. Both the
++      // software and hardware speed paths map packet PTS via open_wall_.
++      // Count stable playback from PLAY, excluding the time spent paused.
++      starved_at_ = base::TimeTicks::Now();
++      if (prime_.user_hold) {
++        // The launcher already handles the pause through STATE. A second
++        // recovery PAUSE would compete with that hold. HOLD_PENDING may
++        // arrive on either side of the PLAY reply.
++        prime_.user_hold = false;
++        refill_since_ = base::TimeTicks();
++        // Only HOLD_PENDING confirms that the launcher accepted a hold.
++        open_wall_ = starved_at_ - held_elapsed_;
++        if (playing_) {
++          held_ = false;
++          wall_runs_ = true;
++          clock_.SetPlaying(true);
++          SendState(kState);
++        }
++        return;
++      }
++      open_wall_ += std::max(base::TimeDelta(), starved_at_ - refill_since_ - delay);
++    }
++    refill_since_ = base::TimeTicks();
++    // Primed frames have been playing since LG applied PLAY, even when
++    // its acknowledgement sat in the socket. Keep their PTS continuous.
++    const bool primed =
++        !prime_.video.sent.is_null() || !prime_.audio.sent.is_null();
++    clock_.SetPlaying(playing_, resumed && primed ? delay : base::TimeDelta());
++    if (resumed && !playing_) {
++      // Without user HOLD the decoder needs another recovery pause.
++      refill_since_ = base::TimeTicks::Now();
++      SendCommand(kRecover, 0);
++    }
++  }
++
++  void FailRefill() {
++    state_->data.refill_failed = true;
++    Restart();
++  }
++
++  bool AudioQueued() const {
++    return !audio_queue_.empty() || !es_queue_.empty();
++  }
++
++  void HaveEnough() {
++    if (have_enough_)
++      return;
++    have_enough_ = true;
++    client_->OnBufferingStateChange(media::BUFFERING_HAVE_ENOUGH,
++                                    media::BUFFERING_CHANGE_REASON_UNKNOWN);
++  }
++
++  // Wall time, so 2x needs twice as much media. A full lane cannot
++  // accept more until the hardware clock starts again.
++  static constexpr base::TimeDelta kPrimeAhead = base::Milliseconds(200);
++
++  bool VideoPrimed() {
++    return video_eos_ || prime_.video.status == PrimeTrack::kFull ||
++           (prime_.has_video && clock_.Until(last_video_end_) >= kPrimeAhead) ||
++           (refill_armed_ && clock_.Until(last_video_ts_) >= kPrimeAhead);
++  }
++
++  bool AudioPrimed() {
++    return !audio_ || drop_audio_ || (audio_eos_ && !AudioQueued()) ||
++           prime_.audio.status == PrimeTrack::kFull ||
++           ((prime_.has_audio || prime_.audio.Ready(false)) &&
++            clock_.Until(last_audio_end_) >= kPrimeAhead);
++  }
++
++  // During a refill only feed packets between PAUSE and PLAY acknowledgements.
++  bool CanPrime() {
++    RequestVideo();
++    RequestAudio();
++    if (pending_rate_)
++      return false;
++    const auto now = base::TimeTicks::Now();
++    // A demuxer callback can run before Tick after a long scheduling delay.
++    // Read any feedback already waiting before declaring a decoder timeout.
++    if (playing_ && (prime_.video.TimedOut(now) || prime_.audio.TimedOut(now))) {
++      PollLauncher();
++      if (!started_ || refill_since_.is_null())
++        return false;
++    }
++    const bool video = prime_.video.Ready(video_eos_ || prime_.has_video);
++    const bool audio = !audio_ || drop_audio_ || prime_.has_audio ||
++                       prime_.audio.Ready(audio_eos_ && !AudioQueued());
++    if (!playing_ || !prime_refill_) {
++      if ((!video && !pending_video_) || (!audio && !AudioQueued()))
++        return false;
++      if (playing_)
++        SendCommand(kRecover, 1);
++      else if (!Starved())
++        HaveEnough();  // A paused page may wait for canplay.
++      return false;
++    }
++
++    if (!video || !audio) {
++      // A slow source is normal. Time out only missing device feedback.
++      if ((!video && prime_.video.TimedOut(now)) ||
++          (!audio && prime_.audio.TimedOut(now))) {
++        FailRefill();
++        return false;
++      }
++      return true;
++    }
++    if (prime_.ready_since.is_null())
++      prime_.ready_since = now;
++    if ((VideoPrimed() && AudioPrimed()) ||
++        now - prime_.ready_since >= base::Milliseconds(500)) {
++      SendCommand(kRecover, 1);
++      return false;
++    }
++    return true;
++  }
++
++  void CheckUnderflow(bool stalled_audio) {
++    // The other track can still be queued or inside NDL.
++    // Re-arm on new video or continued playback of a long frame.
++    if (hardware_refill_ && refill_armed_ && !lost_ && !held_ &&
++        !pending_rate_ && audio_ && !drop_audio_ &&
++        (have_enough_ || !starved_at_.is_null()) && clock_.Now() > start_ts_) {
++      prime_ = {};
++      waiting_for_audio_ = false;
++      refill_armed_ = false;
++      refill_audio_end_ = last_audio_end_;
++      refill_since_ = base::TimeTicks::Now();
++      clock_.SetPlaying(false);
++      SendCommand(kRecover, 0);
++    } else if (stalled_audio) {
++      // RATE may be in flight, or LG may have declined recovery. Do not
++      // advance video, and do not claim a hardware pause for PTS mapping.
++      waiting_for_audio_ = true;
++      clock_.SetPlaying(false);
++    }
++    if (started_)
++      Starve();
++  }
++
++  void BeginRateStream() {
++    if (++rate_epoch_ == 0) {
++      ++rate_epoch_;
++    }
++    applied_rate_ = 1000;
++    if (hardware_rate_) {
++      clock_.SetSpeed(1.0, clock_.Now());
++    }
++    rate_pts_ = start_pts_;
++  }
++
++  // A new renderer starts on the stock path. Never mix LG speed control
++  // with PCM stretching, even when the last acknowledgement went missing.
++  void FailRate() {
++    state_->data.pcm_only = true;
++    LOG(WARNING) << "cn-ndl: falling back to software speed control";
++    Restart();
++  }
++
++  uint32_t DesiredRate() const {
++    return static_cast<uint32_t>(std::lround(wanted_speed_ * 1000));
++  }
++
++  void ApplyRate(const RateCommand& reply, int64_t applied_ms) {
++    if (!pending_rate_ || reply.epoch != rate_epoch_ ||
++        reply.id != pending_rate_->id ||
++        reply.token[0] != pending_rate_->token[0] ||
++        reply.token[1] != pending_rate_->token[1]) {
++      return;
++    }
++    const auto now = base::TimeTicks::Now();
++    base::TimeDelta delay;
++    timespec ts{};
++    if (applied_ms > 0 && clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
++      const int64_t ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
++      if (ms > applied_ms) {
++        delay = std::min(base::Milliseconds(ms - applied_ms), now - rate_sent_at_);
++      }
++    }
++    const uint32_t desired = pending_rate_->desired;
++    pending_rate_.reset();
++    if (!refill_since_.is_null()) {
++      if (reply.desired != desired || reply.applied > 1 ||
++          (desired && !reply.applied)) {
++        // The decoder may still be paused. Reopen without hardware refill.
++        FailRefill();
++        return;
++      }
++      if (reply.applied) {
++        FinishRefill(desired != 0, delay);
++      } else {
++        // The hardware kept consuming audio until PAUSE actually ran.
++        const auto paused_at = now - delay;
++        const auto pause_delay = paused_at - refill_since_;
++        prime_.has_audio = clock_.Until(last_audio_end_) > pause_delay;
++        // A long frame can cover the restart with no further video read.
++        prime_.has_video = clock_.Until(last_video_end_) > pause_delay;
++        refill_since_ = paused_at;
++      }
++      return;
++    }
++    if (reply.desired != desired || reply.applied != desired) {
++      // A rejected, superseded request did not change the hardware speed.
++      if (reply.desired == desired && !reply.applied &&
++          (!playing_ || rate_interrupted_ || desired != DesiredRate()))
++        return;
++      FailRate();
++      return;
++    }
++    const double old_speed = applied_rate_ / 1000.0;
++    const double speed = reply.applied / 1000.0;
++    const auto elapsed = wall_runs_ ? now - open_wall_ : held_elapsed_;
++    rate_pts_ += elapsed * old_speed + clock_.ConfirmSpeed(speed, delay);
++    held_elapsed_ = base::TimeDelta();
++    open_wall_ = now;
++    applied_rate_ = reply.applied;
++  }
++
++  // Speed and recovery share a single confirmed command per stream.
++  void SendCommand(uint32_t type, uint32_t desired) {
++    RateCommand request{};
++    Token(request.token);
++    request.epoch = rate_epoch_;
++    if (++rate_id_ == 0) {
++      ++rate_id_;
++    }
++    request.id = rate_id_;
++    request.desired = desired;
++    if (Send(type, &request, sizeof(request), nullptr, 0)) {
++      pending_rate_ = request;
++      rate_interrupted_ = false;
++      // Start the reply timeout only after the last byte leaves our queue.
++      if (TransportBusy()) {
++        outgoing_.back().command_id = request.id;
++        rate_sent_at_ = base::TimeTicks();
++      } else {
++        rate_sent_at_ = base::TimeTicks::Now();
++      }
++    }
++  }
++
+   void UpdateSpeed() {
++    if (pending_rate_) {
++      if (!rate_sent_at_.is_null() &&
++          base::TimeTicks::Now() - rate_sent_at_ > base::Seconds(5)) {
++        const auto id = pending_rate_->id;
++        PollLauncher();
++        if (started_ && pending_rate_ && pending_rate_->id == id) {
++          if (!refill_since_.is_null()) {
++            FailRefill();
++          } else {
++            FailRate();
++          }
++        }
++      }
++      return;
++    }
++    if (!refill_since_.is_null()) {
++      return;
++    }
++    if (hardware_rate_) {
++      const auto desired = DesiredRate();
++      if (started_ && playing_ && !asking_ && !held_ && !lost_ && rate_epoch_ &&
++          !ended_ && !sent_pts_.empty() && desired != applied_rate_) {
++        SendCommand(kPlayRate, desired);
++      }
++      return;
++    }
++    // Software changes wait until the end of data already sent to LG.
+     if (clock_.WillChange()) {
+       return;
+     }
+@@ -814,6 +1213,7 @@
+   void Restart() {
+     started_ = false;
+     clock_.Stop();
++    CloseTransport();
+     client_->OnError(media::PIPELINE_ERROR_HARDWARE_CONTEXT_RESET);
+   }
+
+@@ -822,7 +1222,7 @@
+     if (!path || !*path) {
+       return false;
+     }
+-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+     if (fd < 0) {
+       return false;
+     }
+@@ -842,10 +1242,7 @@
+
+   void UseFallback(media::PipelineStatusCallback init_cb) {
+     fallback_mode_ = true;
+-    if (fd_ >= 0) {
+-      close(fd_);
+-      fd_ = -1;
+-    }
++    CloseTransport();
+     audio_decoder_.reset();
+     if (cdm_) {
+       fallback_->SetCdm(cdm_, base::DoNothing());
+@@ -894,11 +1291,114 @@
+   // the first play the timeline stands still, or late frames of a paused seek
+   // would count as being after the wanted place.
+   int64_t PtsMs(base::TimeDelta ts) {
+-    base::TimeDelta p = start_pts_ + clock_.Until(ts);
++    // Packets fed during the hardware pause share its frozen time origin.
++    base::TimeDelta elapsed = held_elapsed_;
+     if (wall_runs_) {
+-      p += base::TimeTicks::Now() - open_wall_;
+-    }
+-    return std::max<int64_t>(0, p.InMilliseconds());
++      const auto wall = refill_since_.is_null() || pending_rate_ || !prime_refill_
++                            ? base::TimeTicks::Now()
++                            : refill_since_;
++      elapsed = wall - open_wall_;
++    }
++    // LG scales the media timeline itself at hardware rates.
++    const auto pts = hardware_rate_
++                         ? rate_pts_ + (ts - clock_.Now()) +
++                               elapsed * (applied_rate_ / 1000.0)
++                         : start_pts_ + clock_.Until(ts) + elapsed;
++    return std::max<int64_t>(0, pts.InMilliseconds());
++  }
++
++  // Preserve message boundaries across partial writes. The normal case still
++  // passes the decoder buffers straight to sendmsg without a copy.
++  bool TransportBusy() const { return !outgoing_.empty(); }
++
++  void CloseTransport() {
++    if (fd_ >= 0) {
++      close(fd_);
++      fd_ = -1;
++    }
++    outgoing_.clear();
++    outgoing_bytes_ = 0;
++    reply_bytes_ = 0;
++    closing_ = 0;
++    pending_rate_.reset();
++  }
++
++  void TransportError() {
++    if (transport_failed_)
++      return;
++    transport_failed_ = true;
++    started_ = false;
++    accept_audio_ = false;
++    clock_.Stop();
++    CloseTransport();
++    client_->OnError(media::PIPELINE_ERROR_DECODE);
++  }
++
++  void FlushTransport() {
++    // Finish a partial frame before CLOSE. Dropping this socket would tell
++    // other players the decoder is free in the middle of a seek.
++    if (close_ack_ || !TransportBusy())
++      SendClose();
++    if (TransportBusy() && (!close_ack_ || !ticking_))
++      CloseTransport();
++  }
++
++  void TransportTimeout() {
++    // The factory survives HARDWARE_CONTEXT_RESET. Retry once per stall.
++    if (state_->data.transport_retried) {
++      TransportError();
++      return;
++    }
++    state_->data.transport_retried = true;
++    Restart();
++  }
++
++  // LG cannot acknowledge a packet until its last byte reaches the socket.
++  void MarkPrimeSent(uint32_t type) {
++    if (prime_refill_ && !refill_since_.is_null() &&
++        (type == kVideo || type == kAudio)) {
++      auto& first = type == kVideo ? prime_.video.sent : prime_.audio.sent;
++      if (first.is_null())
++        first = base::TimeTicks::Now();
++    }
++  }
++
++  void DrainTransport() {
++    while (TransportBusy()) {
++      Outbound& item = outgoing_.front();
++      const ssize_t sent =
++          send(fd_, item.bytes.data() + item.offset, item.bytes.size() - item.offset,
++               MSG_NOSIGNAL | MSG_DONTWAIT);
++      if (sent < 0 && errno == EINTR)
++        return;
++      if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++        // A late Tick alone says nothing about the socket. Only time out
++        // after a fresh write still finds it blocked.
++        if (base::TimeTicks::Now() - queue_progress_ >= base::Milliseconds(2500)) {
++          if (started_)
++            TransportTimeout();
++          else
++            CloseTransport();
++        }
++        return;
++      }
++      if (sent <= 0) {
++        if (started_)
++          TransportError();
++        else
++          CloseTransport();
++        return;
++      }
++      queue_progress_ = base::TimeTicks::Now();
++      item.offset += static_cast<size_t>(sent);
++      if (item.offset != item.bytes.size())
++        return;
++      MarkPrimeSent(item.type);
++      if (pending_rate_ && item.command_id == pending_rate_->id)
++        rate_sent_at_ = queue_progress_;
++      outgoing_bytes_ -= item.bytes.size();
++      outgoing_.pop_front();
++    }
+   }
+
+   bool Send(uint32_t type,
+@@ -906,41 +1406,58 @@
+             size_t alen,
+             const void* b,
+             size_t blen) {
+-    if (fd_ < 0) {
++    if (fd_ < 0)
++      return false;
++    // Same per-message bound as the launcher. Allow a small control/audio
++    // tail behind a maximum-sized video access unit.
++    constexpr size_t max_body = 64u << 20;
++    constexpr size_t max_queue = max_body + (256u << 10);
++    if (alen > max_body || blen > max_body - alen) {
++      TransportError();
+       return false;
+     }
+     uint32_t hdr[2] = {type, static_cast<uint32_t>(alen + blen)};
+     iovec iov[3] = {{hdr, sizeof(hdr)},
+                     {const_cast<void*>(a), alen},
+                     {const_cast<void*>(b), blen}};
+-    size_t total = sizeof(hdr) + alen + blen;
+-    msghdr m{};
+-    m.msg_iov = iov;
+-    m.msg_iovlen = 3;
+-    while (total > 0) {
+-      ssize_t r = sendmsg(fd_, &m, MSG_NOSIGNAL);
+-      if (r < 0) {
+-        if (errno == EINTR) {
+-          continue;
+-        }
+-        PLOG(ERROR) << "cn-ndl: launcher socket";
+-        close(fd_);
+-        fd_ = -1;
+-        client_->OnError(media::PIPELINE_ERROR_DECODE);
++    const size_t total = sizeof(hdr) + alen + blen;
++    size_t skip = 0;
++    if (!TransportBusy()) {
++      msghdr m{};
++      m.msg_iov = iov;
++      m.msg_iovlen = 3;
++      const ssize_t sent = sendmsg(fd_, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
++      if (sent == static_cast<ssize_t>(total)) {
++        MarkPrimeSent(type);
++        return true;
++      }
++      if (!sent || (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
++                    errno != EINTR)) {
++        TransportError();
+         return false;
+       }
+-      total -= r;
+-      while (r > 0 && m.msg_iovlen > 0) {  // advance over what was sent
+-        size_t n = std::min<size_t>(r, m.msg_iov[0].iov_len);
+-        m.msg_iov[0].iov_base = static_cast<char*>(m.msg_iov[0].iov_base) + n;
+-        m.msg_iov[0].iov_len -= n;
+-        r -= n;
+-        if (m.msg_iov[0].iov_len == 0) {
+-          m.msg_iov++;
+-          m.msg_iovlen--;
+-        }
+-      }
+-    }
++      if (sent > 0)
++        skip = static_cast<size_t>(sent);
++      queue_progress_ = base::TimeTicks::Now();
++    }
++    if (outgoing_.size() >= 1024 ||
++        total - skip > max_queue - outgoing_bytes_) {
++      TransportError();
++      return false;
++    }
++    auto& item = outgoing_.emplace_back();
++    item.type = type;
++    item.bytes.reserve(total - skip);
++    for (const auto& part : iov) {
++      if (skip >= part.iov_len) {
++        skip -= part.iov_len;
++        continue;
++      }
++      const auto* first = static_cast<const uint8_t*>(part.iov_base);
++      item.bytes.insert(item.bytes.end(), first + skip, first + part.iov_len);
++      skip = 0;
++    }
++    outgoing_bytes_ += item.bytes.size();
+     return true;
+   }
+
+@@ -1017,9 +1534,21 @@
+     }
+     // This stream asks for the decoder again, an earlier loss no longer
+     // matters.
++    ResetCommands();
++    if (TransportBusy() && !closing_) {
++      CloseTransport();
++      if (!Connect()) {
++        TransportError();
++        return;
++      }
++    }
+     PollLauncher();
++    if (!started_) {
++      return;
++    }
+     lost_ = false;
+     free_since_ = base::TimeTicks();
++    held_elapsed_ = base::TimeDelta();
+     start_pts_ = start;
+     sent_pts_.clear();
+     stream_has_audio_ = paused_audio_muted_ = false;
+@@ -1055,7 +1584,14 @@
+         audio_ && !drop_audio_ ? audio_config_.samples_per_second() : 0;
+     o.audio_channels = 2;
+     o.start_ms = static_cast<int32_t>(start_pts_.InMilliseconds());
+-    Send(kOpen, &o, sizeof(o), nullptr, 0);
++    if (hardware_rate_ || hardware_refill_) {
++      BeginRateStream();
++      const uint32_t flags[] = {rate_epoch_, hardware_rate_ ? 1u : 0u};
++      Send(kOpen, &o, sizeof(o), flags,
++           hardware_refill_ ? sizeof(flags) : sizeof(rate_epoch_));
++    } else {
++      Send(kOpen, &o, sizeof(o), nullptr, 0);
++    }
+     // The pipeline set the volume before StartPlayingFrom(); a muted page stays
+     // muted.
+     if (es_audio_) {
+@@ -1097,6 +1633,11 @@
+   void Reopen() {
+     audio_anchored_ = false;
+     open_wall_ = base::TimeTicks::Now();
++    if (close_ack_ && !asking_) {
++      SendClose();
++      if (!started_)
++        return;
++    }
+     SendOpen();
+   }
+   void SendPlay(int on) {
+@@ -1117,7 +1658,15 @@
+   void SendClose() {
+     uint64_t t[2];
+     Token(t);
+-    Send(kClose, t, sizeof(t), nullptr, 0);
++    // Keep the socket across a seek so another video does not get FREE.
++    // Extended CLOSE asks for an ordered acknowledgement. Until it arrives
++    // even a split LOST/NOHW belongs to the previous opening.
++    const uint32_t ack = 1;
++    if (Send(kClose, t, sizeof(t), &ack, close_ack_ ? sizeof(ack) : 0) &&
++        close_ack_) {
++      ++closing_;
++      close_wait_ = base::TimeTicks();
++    }
+   }
+
+   void RequestVideo() {
+@@ -1147,10 +1696,11 @@
+           clock_.HasAllData();
+         } else {
+           pending_video_ = std::move(bufs[0]);
+-          clock_.HasDataUntil(pending_video_->timestamp());
++          clock_.HasDataUntil(pending_video_->timestamp(),
++                              pending_video_->duration());
+           // LG's player starts its timeline with the first frame, which a slow
+           // server may give late.
+-          if (!sent_first_video_ && !asking_) {
++          if (sent_pts_.empty() && !asking_) {
+             open_wall_ = base::TimeTicks::Now();
+           }
+         }
+@@ -1313,7 +1863,8 @@
+       return;
+     }
+     const base::TimeDelta end = b->timestamp() + b->duration();
+-    if (!stretcher_ && clock_.SpeedAt(b->timestamp()) == 1.0) {
++    if (hardware_rate_ ||
++        (!stretcher_ && clock_.SpeedAt(b->timestamp()) == 1.0)) {
+       auto bus = media::AudioBus::Create(ch, frames);
+       b->ReadFrames(frames, 0, 0, bus.get());
+       SendPcm(*bus, frames, b->timestamp(), b->timestamp());
+@@ -1349,6 +1900,8 @@
+         return;
+       }
+       SendPcm(*bus, frames, ts, stretched_);
++      if (!started_)
++        return;
+       stretched_ += media::AudioTimestampHelper::FramesToTime(frames, rate);
+     }
+   }
+@@ -1439,9 +1992,14 @@
+   void SendVideo(const media::DecoderBuffer& b) {
+     int64_t pts = PtsMs(b.timestamp());
+     const uint8_t* p = b.size() ? &*b.begin() : nullptr;
+-    Send(kVideo, &pts, sizeof(pts), p, b.size());
++    if (!Send(kVideo, &pts, sizeof(pts), p, b.size()))
++      return;
+     last_video_ts_ = std::max(last_video_ts_, b.timestamp());
+-    sent_first_video_ = true;
++    if (b.duration().is_positive() && !b.duration().is_max())
++      last_video_end_ = std::max(last_video_end_, b.timestamp() + b.duration());
++    // Even a single reordered frame can resume LG without advancing the
++    // clock limit. Allow one more pause before HAVE_ENOUGH in that case.
++    refill_armed_ = true;
+     sent_pts_.push_back(b.timestamp());
+     if (sent_pts_.size() > 64) {
+       sent_pts_.pop_front();
+@@ -1451,13 +2009,40 @@
+     client_->OnStatisticsUpdate(stats_);
+   }
+
+-  // 10 ms timer while playing; stops itself after Flush.
++  void ScheduleTick() {
++    ticking_ = true;
++    task_runner_->PostDelayedTask(
++        FROM_HERE, base::BindOnce(&CnNdlRenderer::Tick, weak_.GetWeakPtr()),
++        base::Milliseconds(10));
++  }
++
+   void Tick() {
+-    if (!started_ || fallback_mode_) {
++    if (started_)
++      PollLauncher();
++    // A seek may still need to finish a partial frame followed by CLOSE.
++    DrainTransport();
++    if (!started_) {
+       ticking_ = false;
+-      return;
+-    }
+-    PollLauncher();
++      if (TransportBusy())
++        ScheduleTick();
++      return;
++    }
++    // Flush stops Tick, possibly for a long seek. Start the deadline only
++    // when the new stream runs and CLOSE is no longer waiting to be written.
++    if (closing_ && !TransportBusy()) {
++      const auto now = base::TimeTicks::Now();
++      if (close_wait_.is_null()) {
++        close_wait_ = now;
++      } else if (now - close_wait_ >= base::Seconds(5)) {
++        PollLauncher();
++        if (started_ && closing_)
++          TransportTimeout();
++        if (!started_) {
++          ticking_ = false;
++          return;
++        }
++      }
++    }
+     // This video plays without a picture since another one took the TV's only
+     // decoder. That one has stopped, so this one gets the decoder back, as
+     // after a pause (SetPlaybackRate).
+@@ -1469,17 +2054,11 @@
+       Restart();
+       return;
+     }
+-    if (!started_) {
+-      ticking_ = false;
+-      return;
+-    }
+     if (asking_ && granted_) {
+       OpenNow();
+     }
+     Pump();
+-    task_runner_->PostDelayedTask(
+-        FROM_HERE, base::BindOnce(&CnNdlRenderer::Tick, weak_.GetWeakPtr()),
+-        base::Milliseconds(10));
++    ScheduleTick();
+   }
+
+   // The launcher's messages. NOHW: LG's player could not open this stream, so
+@@ -1488,23 +2067,87 @@
+     if (fd_ < 0) {
+       return;
+     }
+-    uint32_t hdr[2];
+-    while (recv(fd_, hdr, sizeof(hdr), MSG_DONTWAIT) ==
+-           static_cast<ssize_t>(sizeof(hdr))) {
+-      if (hdr[0] == kLost && hdr[1] == 0) {
++    // SOCK_STREAM permits partial headers and bodies, including across seeks.
++    constexpr size_t header = sizeof(uint32_t) * 2;
++    auto* bytes = reinterpret_cast<unsigned char*>(&reply_);
++    for (;;) {
++      const size_t need = reply_bytes_ < header ? header : sizeof(reply_);
++      const ssize_t n = recv(fd_, bytes + reply_bytes_, need - reply_bytes_,
++                             MSG_DONTWAIT);
++      if (n < 0 && errno == EINTR) {
++        continue;
++      }
++      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++        return;
++      }
++      if (n <= 0) {
++        TransportError();
++        return;
++      }
++      reply_bytes_ += static_cast<size_t>(n);
++      if (reply_bytes_ < need) {
++        continue;
++      }
++      const bool rate = reply_.type == kRateResult;
++      if (reply_.length != (rate ? sizeof(reply_) - header : 0u)) {
++        TransportError();
++        return;
++      }
++      if (rate && reply_bytes_ == header) {
++        continue;
++      }
++      reply_bytes_ = 0;
++      if (closing_) {
++        if (reply_.type == kClose)
++          --closing_;
++        continue;
++      }
++      if (rate) {
++        ApplyRate(reply_.rate, reply_.applied_ms);
++        if (!started_) {
++          return;
++        }
++        continue;
++      }
++      if (reply_.type >= kVideoFed && reply_.type <= kAudioFull) {
++        if (!refill_since_.is_null() && !pending_rate_) {
++          if (reply_.type == kVideoFed || reply_.type == kVideoFull)
++            prime_.video.OnFeed(reply_.type == kVideoFull);
++          else
++            prime_.audio.OnFeed(reply_.type == kAudioFull);
++        }
++        continue;
++      }
++      if (reply_.type == kHoldPending) {
++        // A hold can reject an in-flight rate change. Its reply may
++        // arrive after Play. Retry only that request on the next tick.
++        if (pending_rate_ && refill_since_.is_null())
++          rate_interrupted_ = true;
++        if (!playing_) {
++          held_ = true;
++          wall_runs_ = false;
++        }
++        continue;
++      }
++      if (reply_.type == kFeedStall) {
++        TransportTimeout();
++        return;
++      }
++      if (reply_.type == kLost) {
++        ResetCommands();
+         lost_ = true;
+       }
+-      if (hdr[0] == kAsk && hdr[1] == 0) {
++      if (reply_.type == kAsk) {
+         granted_ = true;
+       }
+-      if (hdr[0] == kBusy && hdr[1] == 0) {
++      if (reply_.type == kBusy) {
+         refused_ = true;
+         free_since_ = base::TimeTicks();
+       }
+-      if (hdr[0] == kFree && hdr[1] == 0) {
++      if (reply_.type == kFree) {
+         free_since_ = base::TimeTicks::Now();
+       }
+-      if (hdr[0] != kNohw || hdr[1] != 0) {
++      if (reply_.type != kNohw) {
+         continue;
+       }
+       if (OldNdlApi()) {
+@@ -1512,12 +2155,9 @@
+       } else {
+         g_refused_at[NdlCodec(vcfg_.codec())] = base::TimeTicks::Now();
+       }
+-      if (fallback_mode_ || nohw_reported_) {
+-        continue;
+-      }
+-      nohw_reported_ = true;
+       LOG(WARNING) << "cn-ndl: LG's player could not open this stream";
+       Restart();
++      return;
+     }
+   }
+
+@@ -1551,7 +2191,7 @@
+       es_queue_.pop_front();
+     }
+     if (stream_has_audio_ || !paused_audio_ || drop_audio_ ||
+-        !sent_first_video_) {
++        sent_pts_.empty()) {
+       return;
+     }
+     const base::TimeDelta len = lead_;
+@@ -1568,6 +2208,8 @@
+           break;
+         }
+         SendEsAudio(*b);
++        if (!started_)
++          return;
+       }
+       last_audio_end_ = end;
+     } else {
+@@ -1599,71 +2241,127 @@
+   }
+
+   void Pump() {
+-    if (!started_ || fallback_mode_) {
+-      return;
+-    }
++    if (!started_ || (TransportBusy() && !pending_rate_))
++      return;
+     UpdateSpeed();
++    if (!started_ || TransportBusy())
++      return;
+     const base::TimeDelta now = clock_.Now();
+-    if (audio_changed_ && audio_queue_.empty() && es_queue_.empty() &&
+-        now >= last_audio_end_ - lead_ && !ChangeAudioFormat()) {
+-      return;
+-    }
++    // Count media played after writes drain, including partial frames.
++    // Reconnecting, preroll and time spent paused do not earn a restart.
++    if (state_->data.transport_retried && playing_ && have_enough_ &&
++        !sent_pts_.empty() && !lost_ && !held_ && !closing_) {
++      const auto progress = std::min(now, last_video_ts_);
++      if (!stable_from_)
++        stable_from_ = progress;
++      if (progress - *stable_from_ >= base::Seconds(30)) {
++        state_->data.transport_retried = false;
++        stable_from_.reset();
++      }
++    }
++    if (audio_changed_ && !AudioQueued() &&
++        (now >= last_audio_end_ - lead_ ||
++         (!refill_since_.is_null() && !pending_rate_ && !prime_.has_audio)) &&
++        !ChangeAudioFormat()) {
++      return;
++    }
++    if (!started_ || TransportBusy())
++      return;
+     // Nothing goes out yet; a refused video still loads for the page.
+     if (asking_) {
+       RequestVideo();
+       RequestAudio();
+-      if (refused_ && !have_enough_ && (pending_video_ || video_eos_) &&
+-          (!audio_ || !audio_queue_.empty() || !es_queue_.empty() ||
+-           audio_eos_)) {
+-        have_enough_ = true;
+-        client_->OnBufferingStateChange(media::BUFFERING_HAVE_ENOUGH,
+-                                        media::BUFFERING_CHANGE_REASON_UNKNOWN);
+-      }
+-      return;
+-    }
+-    if (!pending_video_ && !video_eos_ && clock_.Waits()) {
+-      Starve();
+-    }
++      if (refused_ && (pending_video_ || video_eos_) &&
++          (!audio_ || AudioQueued() || audio_eos_))
++        HaveEnough();
++      return;
++    }
++    if (refill_since_.is_null() && playing_) {
++      const bool waiting_video = video_read_pending_ && !video_eos_ && !pending_video_;
++      const auto video_end = std::max(last_video_ts_, last_video_end_);
++      // Audio already fed to LG remains playable after our queue drains.
++      if (waiting_video && audio_ && !drop_audio_ && !sent_pts_.empty())
++        clock_.FollowAudio(last_audio_end_, video_end);
++      // An outstanding audio read is normal while buffered audio is playing.
++      // Stop when it runs out, even with video still arriving.
++      const bool stalled_audio =
++          audio_read_pending_ && !audio_eos_ && !drop_audio_ && !AudioQueued() &&
++          last_audio_end_ > start_ts_ && now >= last_audio_end_ &&
++          (pending_video_ || video_eos_ || video_end > last_audio_end_);
++      if (stalled_audio || (waiting_video && clock_.AtLimit()))
++        CheckUnderflow(stalled_audio);
++    }
++    if (waiting_for_audio_) {
++      RequestAudio();
++      if (!AudioQueued() && !audio_eos_ && !drop_audio_)
++        return;
++      waiting_for_audio_ = false;
++      clock_.SetPlaying(playing_);
++    }
++    const bool priming = !refill_since_.is_null();
++    if (!started_ || (priming && !CanPrime()))
++      return;
+     // The first audio read may change the format, which opens a new stream: the
+     // key frame has to wait for that one.
+     if (pending_video_ && audio_answered_) {
+       const base::TimeDelta pts = pending_video_->timestamp();
+       const base::TimeDelta due = VideoDue(pts);
+-      if (playing_ ? clock_.Until(due) <= lead_ : PausedVideoDue(pts, now)) {
++      const bool due_now = playing_ ? clock_.Until(due) <= lead_
++                                    : PausedVideoDue(pts, now);
++      if (priming ? !VideoPrimed() : due_now) {
+         SendVideo(*pending_video_);
++        if (!started_)
++          return;
+         pending_video_.reset();
+         VideoSent(pts);
+       }
+     }
++    if (TransportBusy())
++      return;
+     SendPausedAudio(now);
++    if (!started_ || TransportBusy())
++      return;
+     // a held stream gets its sound as if it played: LG's player is muted and
+     // paused, and plays it from there
+-    const auto audio_due = [this](base::TimeDelta ts) {
++    const auto audio_due = [this, priming](base::TimeDelta ts) {
++      if (priming)
++        return !AudioPrimed() &&
++               (prime_.audio.sent.is_null() || clock_.Until(ts) <= kPrimeAhead);
+       return (playing_ || held_) && clock_.Until(ts) <= audio_lead_;
+     };
+     while (!audio_queue_.empty() &&
+            audio_due(audio_queue_.front()->timestamp())) {
+       SendAudio(std::move(audio_queue_.front()));
+       audio_queue_.pop_front();
++      if (!started_ || TransportBusy())
++        return;
+     }
+     while (!es_queue_.empty() && audio_due(es_queue_.front()->timestamp())) {
+       SendEsAudio(*es_queue_.front());
+       es_queue_.pop_front();
++      if (!started_ || TransportBusy())
++        return;
+     }
+     RequestVideo();
+     RequestAudio();
+-    if (!have_enough_ && !Starved() &&
+-        (sent_first_video_ || pending_video_ || video_eos_) &&
+-        (!audio_ || !audio_queue_.empty() || !es_queue_.empty() ||
+-         audio_eos_)) {
+-      have_enough_ = true;
+-      client_->OnBufferingStateChange(media::BUFFERING_HAVE_ENOUGH,
+-                                      media::BUFFERING_CHANGE_REASON_UNKNOWN);
++    if (priming)
++      return;
++    // A continuous stream can stay slightly behind the playhead. Use the
++    // same starvation threshold on recovery as when entering buffering.
++    if (!Starved()) {
++      const bool ready_video = video_eos_ || pending_video_ ||
++          (!sent_pts_.empty() && (starved_at_.is_null() || !clock_.AtLimit()));
++      const bool ready_audio = !audio_ || drop_audio_ || audio_eos_ ||
++          AudioQueued() || last_audio_end_ > now ||
++          (refill_audio_end_ && last_audio_end_ > *refill_audio_end_);
++      if (have_enough_ || (ready_video && ready_audio)) {
++        refill_audio_end_.reset();
++        HaveEnough();
++      }
+     }
+     if (!ended_ && video_eos_ && !pending_video_ &&
+-        (!audio_ ||
+-         (audio_eos_ && audio_queue_.empty() && es_queue_.empty())) &&
+-        now >= std::max(last_video_ts_, last_audio_end_)) {
++        (!audio_ || (audio_eos_ && !AudioQueued())) &&
++        now >= std::max({last_video_ts_, last_video_end_, last_audio_end_})) {
+       ended_ = true;
+       client_->OnEnded();
+     }
+@@ -1672,6 +2370,7 @@
+   // The demuxer has run dry during playback: the page shows that it is loading,
+   // until data has come without a break for half a second.
+   void Starve() {
++    stable_from_.reset();
+     if (!have_enough_ && starved_at_.is_null()) {
+       return;  // not loaded yet
+     }
+@@ -1715,7 +2414,7 @@
+     if (!OldNdlApi()) {
+       return pts;
+     }
+-    if (!sent_first_video_) {  // new stream or after a seek: start a new run
++    if (sent_pts_.empty()) {  // new stream or after a seek: start a new run
+       pace_index_ = 0;
+       pace_history_.clear();
+     }
+@@ -1765,7 +2464,7 @@
+   raw_ptr<media::DemuxerStream> audio_ = nullptr;
+   std::unique_ptr<media::AudioDecoder> audio_decoder_;
+   media::AudioDecoderConfig audio_config_;  // the format of the sound sent now
+-  const scoped_refptr<CnNdlRendererFactory::PcmOnly> pcm_only_;
++  const scoped_refptr<CnNdlRendererFactory::SharedState> state_;
+   const base::UnguessableToken token_;
+   const base::TimeDelta lead_;
+   const base::TimeDelta audio_lead_;
+@@ -1783,11 +2482,26 @@
+   gfx::Size natural_size_;
+   media::PipelineStatistics stats_;
+   int fd_ = -1;
++  struct Outbound {
++    uint32_t type = 0;
++    uint32_t command_id = 0;
++    size_t offset = 0;
++    std::vector<uint8_t> bytes;
++  };
++  std::deque<Outbound> outgoing_;
++  size_t outgoing_bytes_ = 0;
++  base::TimeTicks queue_progress_;
++  LauncherReply reply_{};
++  size_t reply_bytes_ = 0;
++  const bool close_ack_ = EnvInt("CN_NDL_CLOSE_ACK", 0) == 1;
++  unsigned closing_ = 0;
++  base::TimeTicks close_wait_;
++  bool transport_failed_ = false;
++  std::optional<base::TimeDelta> stable_from_;
+   int gen_ = 0;
+   bool fallback_mode_ = false, started_ = false, playing_ = false,
+        have_enough_ = false, ended_ = false;
+-  bool video_eos_ = false, audio_eos_ = false, sent_first_video_ = false,
+-       accept_audio_ = false;
++  bool video_eos_ = false, audio_eos_ = false, accept_audio_ = false;
+   bool video_read_pending_ = false, audio_read_pending_ = false,
+        audio_decode_pending_ = false;
+   bool audio_changed_ =
+@@ -1796,7 +2510,6 @@
+       false;  // the first audio read since the start has given sound or the end
+   base::TimeTicks starved_at_;
+   bool ticking_ = false;
+-  bool nohw_reported_ = false;
+   bool lost_ = false;
+   base::TimeTicks free_since_;
+   // AskOrOpen
+@@ -1808,6 +2521,43 @@
+   bool preserves_pitch_ = true, render_muted_audio_ = false,
+        played_with_engagement_ = false;
+   double wanted_speed_ = 1.0;
++  const bool hardware_refill_ =
++      !state_->data.refill_failed && EnvInt("CN_NDL_REFILL", 0) == 1;
++  base::TimeTicks refill_since_;
++  bool waiting_for_audio_ = false;
++  const bool prime_refill_ = EnvInt("CN_NDL_PRIME", 0) == 1;
++  struct PrimeTrack {
++    base::TimeTicks sent;
++    enum { kWaiting, kAccepted, kFull } status = kWaiting;
++
++    // A full lane must wait for Play even if a retry succeeds meanwhile.
++    void OnFeed(bool full) {
++      if (status != kFull)
++        status = full ? kFull : kAccepted;
++    }
++
++    // EOS waives the first acknowledgement only if nothing was submitted.
++    bool Ready(bool drained) const { return sent.is_null() ? drained : status != kWaiting; }
++    bool TimedOut(base::TimeTicks now) const {
++      return !sent.is_null() && status == kWaiting && now - sent >= base::Seconds(2);
++    }
++  };
++  struct Prime {
++    PrimeTrack video, audio;
++    bool has_audio = false, has_video = false;  // Buffered when PAUSE took effect.
++    bool user_hold = false;  // Page paused while recovery PLAY was in flight.
++    base::TimeTicks ready_since;
++  } prime_;
++  bool refill_armed_ = false;
++  std::optional<base::TimeDelta> refill_audio_end_;
++  const bool hardware_rate_ =
++      EnvInt("CN_NDL_RATE", 0) == 1 && !state_->data.pcm_only;
++  uint32_t rate_epoch_ = 0, rate_id_ = 0, applied_rate_ = 1000;
++  std::optional<RateCommand> pending_rate_;
++  bool rate_interrupted_ = false;
++  base::TimeTicks rate_sent_at_;
++  base::TimeDelta held_elapsed_;
++  base::TimeDelta rate_pts_;
+   std::unique_ptr<media::AudioRendererAlgorithm>
+       stretcher_;              // from the first other speed on
+   base::TimeDelta stretched_;  // the sound it has given
+@@ -1824,7 +2574,7 @@
+   base::TimeDelta start_pts_;
+   bool wall_runs_ = false;
+   MediaClock clock_;
+-  base::TimeDelta start_ts_, last_video_ts_, last_audio_end_;
++  base::TimeDelta start_ts_, last_video_ts_, last_video_end_, last_audio_end_;
+   base::TimeTicks open_wall_;
+   scoped_refptr<media::DecoderBuffer> pending_video_;
+   std::deque<scoped_refptr<media::AudioBuffer>> audio_queue_;
+@@ -1839,7 +2589,7 @@
+     media::MediaLog* media_log)
+     : fallback_(std::move(fallback)),
+       media_log_(media_log),
+-      pcm_only_(base::MakeRefCounted<PcmOnly>(false)) {}
++      state_(base::MakeRefCounted<SharedState>()) {}
+ CnNdlRendererFactory::~CnNdlRendererFactory() = default;
+
+ // static
+@@ -1864,7 +2614,7 @@
+   }
+   return std::make_unique<CnNdlRenderer>(std::move(fallback), media_task_runner,
+                                          video_renderer_sink, media_log_,
+-                                         pcm_only_);
++                                         state_);
+ }
+
+ }  // namespace content
+diff --git a/src/content/renderer/media/cn_ndl_renderer.h b/src/content/renderer/media/cn_ndl_renderer.h
+--- a/src/content/renderer/media/cn_ndl_renderer.h
++++ b/src/content/renderer/media/cn_ndl_renderer.h
+@@ -25,9 +25,13 @@
+ // launcher socket reachable) and otherwise behaves exactly like RendererImpl.
+ class CnNdlRendererFactory : public media::RendererFactory {
+  public:
+-  // Shared by the renderers of one player, on the media thread: the sound has
+-  // been played at another speed than 1, so it is decoded here.
+-  using PcmOnly = base::RefCountedData<bool>;
++  // Shared across renderer restarts for one player, on the media thread.
++  struct PlaybackState {
++    bool pcm_only = false;
++    bool transport_retried = false;
++    bool refill_failed = false;
++  };
++  using SharedState = base::RefCountedData<PlaybackState>;
+
+   CnNdlRendererFactory(std::unique_ptr<media::RendererFactory> fallback,
+                        media::MediaLog* media_log);
+@@ -47,7 +51,7 @@
+  private:
+   std::unique_ptr<media::RendererFactory> fallback_;
+   raw_ptr<media::MediaLog> media_log_;
+-  const scoped_refptr<PcmOnly> pcm_only_;
++  const scoped_refptr<SharedState> state_;
+ };
+
+ }  // namespace content

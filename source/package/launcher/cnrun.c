@@ -7,13 +7,13 @@
 // (hardware decode of H.264/HEVC/VP9/AV1, picture on the TV's video plane under Chrome's window).
 //
 // Protocol on the Unix stream socket $CN_MEDIA_SOCK (one message = cn_hdr + payload, host byte order):
-//   OPEN  (renderer)  cn_open: codec, size, audio rate        -> unload old stream, load new one
+//   OPEN  (renderer)  cn_open [+ epoch [+ flags]]             -> unload old stream, load new one
 //   VIDEO (renderer)  int64 pts_ms + one access unit          -> NDL_DirectVideoPlay
 //   AUDIO (renderer)  int64 pts_ms + S16LE stereo PCM, or one AAC/Opus frame after AUDIOCFG -> NDL_DirectAudioPlay
 //   AUDIOCFG, VOLUME (renderer) compressed audio, see cn_audiocfg below
 //   HDR   (renderer) PQ/HLG video's colour and mastering display, see cn_hdrcfg below (patch 0077)
 //   DOVI  (renderer) Dolby Vision profile of the stream that follows, see cn_dovicfg below (patch 0087)
-//   CLOSE (renderer)  token                                    -> unload if it is the current stream
+//   CLOSE (renderer)  token [+ uint32 requesting ordered CLOSE acknowledgement] -> unload if current
 //   GEOM  (viz)       token + video rect in window pixels      -> place the video plane (own exported window)
 //   WINID (browser)   window id Chrome exported from its own window surface -> used for SetWindowId; LSM shows
 //                     a video window only when it belongs to the app window (ours alone stayed black)
@@ -87,7 +87,13 @@ enum {
   CN_STATE = 18,
   CN_ASK = 19,
   CN_BUSY = 20,
-  CN_FREE = 21
+  CN_FREE = 21,
+  CN_PLAY_RATE = 32,
+  CN_RATE_RESULT = 33,
+  CN_RECOVER = 34,  // cn_rate: pause for refill (0), resume (1)
+  CN_FEED_STALL = 35,  // bounded restart when the decoder stops accepting packets
+  CN_VIDEO_FED = 36, CN_AUDIO_FED, CN_VIDEO_FULL, CN_AUDIO_FULL,
+  CN_HOLD_PENDING = 40  // LG holds this stream until Play.
 };
 struct cn_hdr {
   uint32_t type, len;
@@ -254,7 +260,7 @@ static int old_vopen, old_aopen;  // which API 1 streams are open
 static char hw_state[700];        // $tdir/hw.state: "bad" after an API 1 call failed
 static int old_hw_off;            // 1: API 1 failed in this session; every later OPEN gets NOHW
 static long vframes;
-static int ndl_ok, inited, loaded, cur_rate;
+static int ndl_ok, inited, loaded, feed_silence;
 static uint64_t cur_token[2];
 static int cur_owner = -1;           // client fd that opened the current stream
 static int cur_playing, cur_played;  // the current stream plays now / has been played (STATE, patch 0099)
@@ -351,7 +357,17 @@ static long long mono_ms(void) {
 static void send_msg(int fd, const void *m, size_t n) {
   uint32_t type;
   memcpy(&type, m, sizeof type);
-  if (send(fd, m, n, MSG_NOSIGNAL | MSG_DONTWAIT) != (ssize_t)n) L("message %u: %s", type, strerror(errno));
+  ssize_t sent;
+  do {
+    sent = send(fd, m, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+  } while (sent < 0 && errno == EINTR);
+  if (sent != (ssize_t)n) {
+    L("message %u: %s", type, strerror(errno));
+    // Partial messages break framing. Never silently lose a close acknowledgement.
+    if (sent >= 0 || type == CN_CLOSE || type == CN_RATE_RESULT ||
+        (type >= CN_FEED_STALL && type <= CN_HOLD_PENDING))
+      shutdown(fd, SHUT_RDWR);
+  }
 }
 static void tell(int fd, uint32_t type) {
   struct cn_hdr h = {type, 0};
@@ -400,6 +416,8 @@ static void ask_message(int fd, const unsigned char *p, uint32_t len) {
   if (busy) L("paused video: no decoder, another one %s", live || cur_playing ? "plays" : "was watched");
   tell(fd, busy ? CN_BUSY : CN_ASK);
 }
+static void feed_resume(void);
+static void hold_on_state(int playing);
 static void state_message(int fd, const unsigned char *p, uint32_t len) {
   struct {
     uint64_t token[2];
@@ -408,7 +426,11 @@ static void state_message(int fd, const unsigned char *p, uint32_t len) {
   if (len < sizeof a) return;
   memcpy(&a, p, sizeof a);
   if (loaded && fd == cur_owner && !memcmp(cur_token, a.token, sizeof cur_token)) {
-    if (cur_playing != a.playing) lost_tell(a.playing ? CN_BUSY : CN_FREE);
+    if (cur_playing != a.playing) {
+      hold_on_state(a.playing);
+      if (a.playing) feed_resume();
+      lost_tell(a.playing ? CN_BUSY : CN_FREE);
+    }
     cur_playing = a.playing;
     cur_played = a.played;
   }
@@ -439,6 +461,24 @@ static long long smp_pts_scale = 1;
 static long long start_ms, start_sub;
 static int start_mode = 1;  // 0 off, 1 on, 2 plain
 static long long start_ns(void) { return start_mode == 1 ? start_ms * 1000000 : 0; }
+struct cn_rate {
+  uint64_t token[2];
+  uint32_t epoch, id, desired, applied;
+};
+_Static_assert(sizeof(struct cn_rate) == 32, "media rate message");
+_Static_assert(sizeof(struct cn_open) == 40, "media open message");
+
+// Only the socket thread mutates this state. A seek creates a new OPEN epoch.
+static struct {
+  uint32_t epoch, applied;
+  struct cn_rate pending;
+  int attempts, refill_paused, hardware_rate;
+  unsigned prime_reports;
+  long long next, deadline;
+} playback_rate;
+
+static int rate_enabled, refill_enabled;
+static _Bool (*smp_setrate)(void *, const char *), (*smp_ready)(void *);
 static void *smp_self;  // NDL's player object while the current stream runs on BUFFERSTREAM (for setVolume)
 
 // ---- LG's player library (libplayerAPIs) ----
@@ -595,11 +635,9 @@ static void player_load(void) {
 static int es_ok;      // the launcher offers compressed audio (CN_MEDIA_ES_AUDIO set)
 static int es_codecs;  // the codecs it offers, bit (1 << AUDIOCFG codec): 2 AAC, 4 Opus, 8 AC-3, 16 E-AC-3
 static struct {
-  uint64_t token[2];
   int codec;
   char info[512];
-} es_cfg, es_cur;         // last AUDIOCFG; the current stream's
-static int es_rewritten;  // the current stream's load went to BUFFERSTREAM with es_cur's codec
+} es_cur;
 static void *es_obj;      // the current stream's player object while it plays compressed audio (for setVolume)
 static int es_vol = 100;  // the page's volume for LG's player, 0..100
 static int o_es_silent;   // compressed audio this stream's player can't take: dropped, the stream plays without sound
@@ -621,43 +659,37 @@ static void b64(const unsigned char *in, size_t n, char *out, size_t outn) {
 static const char *es_name(int codec) {
   return codec == 1 ? "AAC" : codec == 2 ? "OPUS" : codec == 3 ? "AC3" : codec == 4 ? "AC3 PLUS" : "?";
 }
-static void es_audiocfg(const unsigned char *p, uint32_t len) {
-  struct cn_audiocfg c;
-  if (!es_ok || len < sizeof c) return;
-  memcpy(&c, p, sizeof c);
-  const unsigned char *hdr = p + sizeof c;
-  uint32_t hl = c.header_len <= len - sizeof c ? c.header_len : 0;
-  memset(&es_cfg, 0, sizeof es_cfg);
-  if (c.channels < 1 || c.channels > 8 || c.rate < 8000 || c.rate > 96000) {
-    L("audio cfg refused: %d ch %d Hz", c.channels, c.rate);
+static void es_audiocfg(const struct cn_audiocfg *c, const unsigned char *hdr) {
+  uint32_t hl = c->header_len;
+  if (c->channels < 1 || c->channels > 8 || c->rate < 8000 || c->rate > 96000) {
+    L("audio cfg refused: %d ch %d Hz", c->channels, c->rate);
     return;
   }
-  memcpy(es_cfg.token, c.token, sizeof es_cfg.token);
-  if (c.codec == 1) {
-    snprintf(es_cfg.info, sizeof es_cfg.info,
+  if (c->codec == 1) {
+    snprintf(es_cur.info, sizeof es_cur.info,
              ",\"aacInfo\":{\"channels\":%d,\"format\":\"adts\",\"frequency\":%d,"
              "\"profile\":%d}",
-             c.channels, c.rate / 1000, c.object_type);
-  } else if (c.codec == 2) {
+             c->channels, c->rate / 1000, c->object_type);
+  } else if (c->codec == 2) {
     char h64[200] = "";
     // OpusHead from WebM's CodecPrivate (19 bytes for stereo); anything else is left out
-    if (hl >= 19 && hl <= 140 && !memcmp(hdr, "OpusHead", 8)) b64(hdr, hl, h64, sizeof h64);
-    snprintf(es_cfg.info, sizeof es_cfg.info, ",\"opusInfo\":{\"channels\":%d,\"sampleRate\":%.1f%s%s%s}", c.channels,
-             c.rate / 1000.0, h64[0] ? ",\"streamHeader\":\"" : "", h64, h64[0] ? "\"" : "");
-  } else if (c.codec == 3) {
+    if (hl >= 19 && !memcmp(hdr, "OpusHead", 8)) b64(hdr, hl, h64, sizeof h64);
+    snprintf(es_cur.info, sizeof es_cur.info, ",\"opusInfo\":{\"channels\":%d,\"sampleRate\":%.1f%s%s%s}", c->channels,
+             c->rate / 1000.0, h64[0] ? ",\"streamHeader\":\"" : "", h64, h64[0] ? "\"" : "");
+  } else if (c->codec == 3) {
     // Dolby Digital (patch 0073): LG's player reads rate and channels from the sync frames; Kodi's webOS player sends
     // "AC3" without an info object (xbmc MediaPipelineWebOS.cpp, facts only)
-    es_cfg.info[0] = 0;
-  } else if (c.codec == 4) {
+    es_cur.info[0] = 0;
+  } else if (c->codec == 4) {
     // Dolby Digital Plus: "AC3 PLUS" + ac3PlusInfo {channels, frequency (kHz)}, as Kodi sends it
-    snprintf(es_cfg.info, sizeof es_cfg.info, ",\"ac3PlusInfo\":{\"channels\":%d,\"frequency\":%.1f}", c.channels,
-             c.rate / 1000.0);
+    snprintf(es_cur.info, sizeof es_cur.info, ",\"ac3PlusInfo\":{\"channels\":%d,\"frequency\":%.1f}", c->channels,
+             c->rate / 1000.0);
   } else {
-    L("audio cfg: codec %d unknown", c.codec);
+    L("audio cfg: codec %d unknown", c->codec);
     return;
   }
-  es_cfg.codec = c.codec;
-  L("audio cfg: %s %d Hz, %d ch, header %u bytes", es_name(c.codec), c.rate, c.channels, hl);
+  es_cur.codec = c->codec;
+  L("audio cfg: %s %d Hz, %d ch, header %u bytes", es_name(c->codec), c->rate, c->channels, hl);
 }
 static void smp_volume(void *obj, int vol, const char *why) {
   if (!obj || !smp_setvol) return;
@@ -677,18 +709,25 @@ static void smp_volume(void *obj, int vol, const char *why) {
 // The renderer says PLAY 0 before the OPEN of such a stream. Then the player is muted, runs until it reports its first
 // position (the wanted frame is on the screen), is paused, and plays on from there at PLAY 1.
 enum { HOLD_NO = 0, HOLD_WAIT = 1, HOLD_PAUSED = 2 };
-static struct {
-  uint64_t token[2];
-  int set;
-} hold_cfg;  // the last PLAY 0
 static pthread_mutex_t hold_mu = PTHREAD_MUTEX_INITIALIZER;
+static int hold_enabled;
 static int hold;        // HOLD_* of the current stream
 static void *hold_obj;  // its player object
 static _Bool (*smp_pause)(void *), (*smp_play)(void *);
 static void es_apply_volume(const char *why) { smp_volume(es_obj, hold ? 0 : es_vol, why); }
+static void es_audio_feed(const char *player, const char *msg, const char *result) {
+  ++es_afeeds;
+  if (es_afeeds <= 3) L("%s audio feed %ld: %s -> %s", player, es_afeeds, msg, result ? result : "?");
+  // A volume set before loading finished may be lost, including on muted previews.
+  if (es_vol != 100 && (es_afeeds == 1 || es_afeeds == 10 || es_afeeds == 50 || es_afeeds == 200))
+    es_apply_volume("again");
+}
+static int pause_symbols(void) {
+  return player_sym((void **)&smp_pause, "_ZN17StarfishMediaAPIs5PauseEv") &&
+         player_sym((void **)&smp_play, "_ZN17StarfishMediaAPIs4PlayEv");
+}
 static int hold_setup(const char *opts) {
-  int ok = !strstr(opts, "hold=off") && player_sym((void **)&smp_pause, "_ZN17StarfishMediaAPIs5PauseEv") &&
-           player_sym((void **)&smp_play, "_ZN17StarfishMediaAPIs4PlayEv");
+  int ok = !strstr(opts, "hold=off") && pause_symbols();
   if (ok) player_sym((void **)&smp_setvol, "_ZN17StarfishMediaAPIs9setVolumeEPKc");
   L("paused videos: %s", ok ? "LG's player is paused at the wanted frame" : "not held");
   if (ok) setenv("CN_NDL_HOLD", "1", 1);
@@ -741,8 +780,9 @@ static void hold_begin(void *obj) {
 static void hold_shown(void) {  // LG's thread: the player reported a position
   pthread_mutex_lock(&hold_mu);
   if (hold == HOLD_WAIT && hold_obj) {
-    hold = HOLD_PAUSED;
-    L("paused video: picture is there, pause = %d", smp_pause(hold_obj));
+    int paused = smp_pause(hold_obj);
+    if (paused) hold = HOLD_PAUSED;
+    L("paused video: picture is there, pause = %d", paused);
   }
   pthread_mutex_unlock(&hold_mu);
 }
@@ -753,7 +793,27 @@ static void hold_release(void) {
   hold = HOLD_NO;
   if (was && obj) {
     smp_volume(obj, es_obj ? es_vol : 100, "play");
-    if (was == HOLD_PAUSED) L("paused video: play = %d", smp_play(obj));
+    if (was == HOLD_PAUSED && !smp_play(obj)) tell(cur_owner, CN_FEED_STALL);
+  }
+  pthread_mutex_unlock(&hold_mu);
+}
+// Hold an active player immediately. Before the first position, let LG
+// decode the preview frame just as it does for a paused OPEN.
+static void hold_on_state(int playing) {
+  if (!hold_enabled || !smp_self || !smp_pause || !smp_play || live || playback_rate.refill_paused) return;
+  if (playing) {
+    hold_release();
+    return;
+  }
+  pthread_mutex_lock(&hold_mu);
+  if (!hold) {
+    int shown = __atomic_load_n(&vol_seen, __ATOMIC_ACQUIRE) & VOL_PLAYING;
+    // If LG isn't ready yet, keep the preview muted and retry on position.
+    int paused = shown && smp_pause(smp_self);
+    hold = paused ? HOLD_PAUSED : HOLD_WAIT;
+    hold_obj = smp_self;
+    smp_volume(hold_obj, 0, "paused");
+    tell(cur_owner, CN_HOLD_PENDING);
   }
   pthread_mutex_unlock(&hold_mu);
 }
@@ -772,11 +832,7 @@ static void hold_end(void) {  // before the player object goes away
 // media.opts "hdr=off" turns it all off.
 static int hdr_ok;  // the launcher passes HDR on (CN_MEDIA_HDR set)
 static _Bool (*smp_sethdr)(void *, const char *);
-static struct {
-  uint64_t token[2];
-  int set;
-  char json[768];
-} hdr_cfg, hdr_cur;  // last HDR message; the stream's
+static char hdr_cur[768];
 static void hdr_json(const struct cn_hdrcfg *h, char *out, size_t n) {
   const int pq = h->transfer == 16;
   // a mastering display without usable numbers counts as none
@@ -803,37 +859,21 @@ static void hdr_json(const struct cn_hdrcfg *h, char *out, size_t n) {
 #undef R5
 }
 static void hdr_apply(void *self, const char *why) {
-  if (!self || !smp_sethdr || !hdr_cur.set) return;
+  if (!self || !smp_sethdr || !hdr_cur[0]) return;
   const char *prev = crumb;
   long prev_since = crumb_since;
   CRUMB("StarfishMediaAPIs::setHdrInfo");
-  _Bool r = smp_sethdr(self, hdr_cur.json);
+  _Bool r = smp_sethdr(self, hdr_cur);
   crumb = prev;
   crumb_since = prev_since;
-  L("smp setHdrInfo (%s) = %d: %s", why, r, hdr_cur.json);
+  L("smp setHdrInfo (%s) = %d: %s", why, r, hdr_cur);
 }
-static void hdr_message(const unsigned char *p, uint32_t len);  // below, needs the current stream
 // ---- Dolby Vision (patch 0087) ----
 // LG's buffered player decodes Dolby Vision when the load message says so: "DolbyHdrInfo" next to "codec", with the
 // profile as a number, "trackType" "single" (one layer) and "encryptionType" "clear"; the codec stays "H265". Without
 // it the same stream plays as its HDR10/HLG base layer (profile 8) or with wrong colours (profile 5). Keys as Kodi's
 // webOS player sends them (xbmc MediaPipelineWebOS.cpp, facts only).
-static struct {
-  uint64_t token[2];
-  int profile;
-} dovi_cfg, dovi_cur;  // last DOVI message; the stream's
-static void dovi_message(const unsigned char *p, uint32_t len) {
-  struct cn_dovicfg d;
-  if (!hdr_ok || len < sizeof d) return;
-  memcpy(&d, p, sizeof d);  // aligned copy, as for HDR
-  if (d.profile != 5 && d.profile != 8) {
-    L("dolby vision: profile %d not passed on", d.profile);
-    return;
-  }
-  memcpy(dovi_cfg.token, d.token, sizeof dovi_cfg.token);
-  dovi_cfg.profile = d.profile;
-  L("dolby vision: profile %d", d.profile);
-}
+static int dovi_profile;
 // At startup, after es_setup: HDR info needs BUFFERSTREAM through NDL (cn_smp_load) and setHdrInfo.
 static void hdr_setup(const char *opts) {
   if (strstr(opts, "hdr=off")) {
@@ -954,10 +994,10 @@ static char *smp_buffer_payload(const char *in) {
              k);
   }
   char dovi[96] = "";
-  if (dovi_cur.profile && !strcmp(vcodec, "H265"))
+  if (dovi_profile && !strcmp(vcodec, "H265"))
     snprintf(dovi, sizeof dovi,
              "\"DolbyHdrInfo\":{\"encryptionType\":\"clear\",\"profileId\":%d,\"trackType\":\"single\"},",
-             dovi_cur.profile);
+             dovi_profile);
   char *out = malloc(4096);
   if (!out) return NULL;
   snprintf(
@@ -972,9 +1012,11 @@ static char *smp_buffer_payload(const char *in) {
       "\"restartStreaming\":false,\"bufferingCtrInfo\":{\"bufferMaxLevel\":0,\"bufferMinLevel\":0,\"preBufferByte\":0,"
       "\"qBufferLevelAudio\":0,\"qBufferLevelVideo\":0,\"srcBufferLevelAudio\":{\"minimum\":1,\"maximum\":1048576},"
       "\"srcBufferLevelVideo\":{\"minimum\":1,\"maximum\":8388608}}},"
-      "\"needAudio\":false,\"queryPosition\":false,"
+      "%s\"needAudio\":false,\"queryPosition\":false,"
       "\"adaptiveStreaming\":{\"audioOnly\":false,\"maxWidth\":%d,\"maxHeight\":%d,\"maxFrameRate\":60}}}]}",
-      app, win, dovi, vcodec, aud, start_ns(), pcm, w, h);
+      app, win, dovi, vcodec, aud, start_ns(), pcm,
+      playback_rate.hardware_rate ? "\"seekMode\":\"keep-rate\",\"transmission\":{\"trickType\":\"client-side\"}," : "",
+      w, h);
   return out;
 }
 _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, const char *)) {
@@ -1007,13 +1049,16 @@ _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, co
   L("smp load = %d", r);
   smp_self = c && r ? self : NULL;
   if (!smp_self) start_sub = start_ms;
-  if (smp_self && hdr_cur.set) hdr_apply(self, "load");  // patch 0077: after Load, as Kodi does
-  es_rewritten = c && r && es_cur.codec;
-  es_obj = es_rewritten ? self : NULL;
+  hdr_apply(smp_self, "load");  // patch 0077: after Load, as Kodi does
+  es_obj = es_cur.codec ? smp_self : NULL;
   if (smp_self) hold_begin(self);
   free(c);
   return r;
 }
+
+// The NDL hook runs inside the corresponding DirectVideo/AudioPlay call.
+enum { FEED_UNKNOWN, FEED_OK, FEED_FULL };
+static _Thread_local int ndl_feed_result;
 
 // StarfishMediaAPIs::Feed returns a std::string: on 32-bit ARM the caller passes the return slot first, then `this`.
 // Exported like Load above, so NDL's per-frame Feed lands here: it logs the first feeds of a stream and, for
@@ -1044,29 +1089,14 @@ void cn_smp_feed(void *ret, void *self, const char *payload) {
   real(ret, self, msg);
   // the result is a libstdc++ std::string (C++11 ABI): its first word points at the characters
   const char *res = ret ? *(const char *const *)ret : NULL;
-  // BUFFERSTREAM answers "BufferFull" when its queue is full; NDL then drops the frame (a lost reference frame
-  // smears the picture). Wait and send the same frame again (up to 2 s); the launcher stops reading the socket
-  // meanwhile, so the renderer waits too.
-  for (int i = 0; smp_pts_scale != 1 && res && strstr(res, "BufferFull") && i < 400; i++) {
-    usleep(5000);
-    vol_answer();
-    // destroy the old result by hand before constructing the next one in the same slot: a std::string on 32-bit
-    // libstdc++ is {char *p; size_t n; char local[16]}, and p points at local unless the text is longer than 15
-    // bytes ({"returnValue":"BufferFull"} is), in which case operator new allocated it (operator delete = free)
-    char *old = *(char **)ret;
-    if (old != (char *)ret + 8) free(old);
-    real(ret, self, msg);
-    res = *(const char *const *)ret;
+  if (self == smp_self && smp_pts_scale != 1 && res && strstr(res, "BufferFull")) {
+    ndl_feed_result = FEED_FULL;
+    return;
   }
   static int bad_logged;
   int ok = res && strstr(res, "Ok");
-  if (es_rewritten && strstr(msg, "\"esData\":2")) {  // compressed audio: log the first ones, check the volume
-    es_afeeds++;
-    if (es_afeeds <= 3) L("smp audio feed %ld: %s -> %s", es_afeeds, msg, res ? res : "?");
-    // a volume set before the player finished loading may be lost: set it again early on (muted previews)
-    if (es_vol != 100 && (es_afeeds == 1 || es_afeeds == 10 || es_afeeds == 50 || es_afeeds == 200))
-      es_apply_volume("again");
-  }
+  if (self == smp_self && ok && ndl_feed_result != FEED_FULL) ndl_feed_result = FEED_OK;
+  if (es_obj && es_obj == self && strstr(msg, "\"esData\":2")) es_audio_feed("smp", msg, res);
   if (smp_feeds_logged < 6) {
     smp_feeds_logged++;
     L("smp feed: %s -> %s", msg, res ? res : "?");
@@ -1272,7 +1302,8 @@ enum { HV_NONE, HV_NEW, HV_TRYING, HV_OK };
 static int hv_state;  // HV_NONE: not kept (webOS 4 and newer)
 static char hv_path[700];
 static void hv_note(int state, const char *text);
-static int sf_late(void) { return !sf_ready && sf_tries >= 15 && mono_ms() - sf_first_ms > 8000; }
+enum { SF_LOAD_TIMEOUT_MS = 8000 };
+static int sf_late(void) { return !sf_ready && sf_tries >= 15 && mono_ms() - sf_first_ms > SF_LOAD_TIMEOUT_MS; }
 static unsigned char *sf_blocks[4];  // player objects; never freed (a late callback may still refer to one)
 static int sf_next_block;
 
@@ -1591,9 +1622,6 @@ static int sf_open(const struct cn_open *o, const char *window) {
   _Bool r = sf.load(api, msg, sf_event);
   CRUMB(NULL);
   L("direct player: load = %d, media id %s", r, mid ? mid : "?");
-  // compressed audio: setVolume goes to this player object (es_apply_volume)
-  if (r && sf_audio && es_cur.codec == 1) es_obj = api;
-  if (r) hold_begin(api);
   if (!r) {
     pthread_mutex_lock(&sf_mu);
     sf_api = NULL;
@@ -1603,48 +1631,38 @@ static int sf_open(const struct cn_open *o, const char *window) {
     sf.dtor(api);
     return 0;
   }
+  if (sf_audio && es_cur.codec == 1) es_obj = api;
+  hold_begin(api);
   sf_place();
   return 1;
 }
 
 // Feeds one access unit (video) or PCM block (audio); pts in ms since the stream's OPEN, the player wants ns.
-static void sf_send(int video, const void *p, unsigned int n, long long pts_ms) {
+static int sf_send(int video, const void *p, unsigned int n, long long pts_ms) {
   void *api = sf_api;
-  if (!api) return;
-  if (!video && !sf_audio) return;
+  if (!api || (!video && !sf_audio)) return 0;
   char json[160], res[128];
-  if (video && !sf_tries++) sf_first_ms = mono_ms();
   snprintf(json, sizeof json, "{\"bufferAddr\":\"%p\",\"bufferSize\":%u,\"pts\":%lld,\"esData\":%d}", p, n,
            pts_ms * 1000000LL, video ? 1 : 2);
   sf_call_feed(api, json, res, sizeof res);
-  // a full queue: wait and send the same unit again (up to 2 s); the socket is not read meanwhile, so the renderer
-  // waits too (as cn_smp_feed does on webOS 5+)
-  for (int i = 0; strstr(res, "BufferFull") && i < 400 && !(sf_guard && (sf_err || sf_late())); i++) {
-    usleep(5000);
-    vol_answer();
-    sf_call_feed(api, json, res, sizeof res);
-  }
+  if (strstr(res, "BufferFull")) return 1;
   int ok = strstr(res, "Ok") != NULL;
   if (sf_feeds_logged < 6 || (!ok && sf_feeds_logged < 30)) {
     sf_feeds_logged++;
     L("direct player: feed %s -> %s", json, res);
   }
-  if (!video && es_obj && es_obj == api) {  // compressed audio (patch 0073)
-    es_afeeds++;
-    if (es_afeeds <= 3) L("direct audio feed %ld: %s -> %s", es_afeeds, json, res);
-    // a volume set before the player finished loading may be lost: set it again early on too (muted previews)
-    if (es_vol != 100 && (es_afeeds == 1 || es_afeeds == 10 || es_afeeds == 50 || es_afeeds == 200))
-      es_apply_volume("again");
-  }
-  if (ok && video) sf_fed++;
-  if (ok && video && sf_acb && sf_ready && !sf_acb_playing) {
+  if (!video && es_obj == api) es_audio_feed("direct", json, res);
+  if (!ok || !video) return 0;
+  ++sf_fed;
+  if (sf_acb && sf_ready && !sf_acb_playing) {
     sf_acb_playing = 1;
     long task = 0;
     int r = sf.acb_state(sf_acb, SF_ACB_FOREGROUND, SF_PLAYSTATE_PLAYING, &task);
     L("direct player: ACB playing = %d", r);
   }
-  if (ok && video && (sf_fed == 1 || sf_fed % 1500 == 0))
+  if (sf_fed == 1 || sf_fed % 1500 == 0)
     L("direct player: video frame %d pts %lld ms", sf_fed, pts_ms);
+  return 0;
 }
 
 // Unload can take long and must not hold up the next stream: it runs on its own thread, and the caller waits at most 3
@@ -1700,40 +1718,137 @@ static void sf_close(const char *why) {
     L("direct player: unload still running after 3 s, going on");
 }
 
-static void hdr_message(const unsigned char *p, uint32_t len) {
-  struct cn_hdrcfg h;
-  if (!hdr_ok || len < sizeof h) return;
-  memcpy(&h, p, sizeof h);  // aligned copy: messages sit at any offset in the read buffer
-  if (h.transfer != 16 && h.transfer != 18) {
-    L("hdr: transfer %d is not PQ or HLG", h.transfer);
+static void feed_reset(void);
+static void rate_result(int fd, struct cn_rate request, uint32_t applied) {
+  struct {
+    struct cn_hdr header;
+    struct cn_rate body;
+    int64_t applied_ms;
+  } reply = {{CN_RATE_RESULT, sizeof request + sizeof(int64_t)}, request, 0};
+  _Static_assert(sizeof reply == 48, "media rate reply");
+  reply.body.applied = applied;
+  reply.applied_ms = mono_ms();
+  L("ndl control epoch=%u id=%u desired=%u applied=%u", request.epoch, request.id, request.desired, applied);
+  send_msg(fd, &reply, sizeof reply);
+}
+static void rate_finish(uint32_t applied) {
+  if (applied) playback_rate.applied = applied;
+  if (cur_owner >= 0) rate_result(cur_owner, playback_rate.pending, applied);
+  playback_rate.pending.id = 0;
+}
+static void rate_reset(void) {
+  if (playback_rate.pending.id) rate_finish(0);
+  memset(&playback_rate, 0, sizeof playback_rate);
+  playback_rate.applied = 1000;
+}
+static void load_watch(void);
+static int control_available(void) {
+  if (!loaded || !smp_self || !smp_ready || live) return 0;
+  pthread_mutex_lock(&hold_mu);
+  int held = hold != HOLD_NO;
+  pthread_mutex_unlock(&hold_mu);
+  return !held;
+}
+static int peer_gone(int fd) {
+  struct pollfd peer = {.fd = fd};
+  return poll(&peer, 1, 0) > 0 && (peer.revents & (POLLHUP | POLLERR | POLLNVAL));
+}
+static int rate_available(void) {
+  return playback_rate.hardware_rate && smp_setrate && !playback_rate.refill_paused && control_available();
+}
+static void rate_tick(void) {
+  if (!playback_rate.pending.id) return;
+  // A load error must report NOHW before stream_close cancels the rate request.
+  load_watch();
+  if (!playback_rate.pending.id) return;
+  long long now = mono_ms();
+  if (now < playback_rate.next) return;
+  // If the event loop ran late, allow a ready player one first attempt
+  // during the grace period. Retries have a separate, strict deadline.
+  long long late = now - playback_rate.deadline;
+  if (!rate_available() || peer_gone(cur_owner) || late >= (playback_rate.attempts ? 0 : 2000)) {
+    rate_finish(0);
     return;
   }
-  memset(&hdr_cfg, 0, sizeof hdr_cfg);
-  memcpy(hdr_cfg.token, h.token, sizeof hdr_cfg.token);
-  hdr_json(&h, hdr_cfg.json, sizeof hdr_cfg.json);
-  hdr_cfg.set = 1;
-  L("hdr: %s, primaries %d, matrix %d, %s range, mastering display %s, light levels %s",
-    h.transfer == 16 ? "PQ" : "HLG", h.primaries, h.matrix, h.full_range ? "full" : "limited",
-    h.has_mdcv ? "yes" : "no (typical values)", h.has_clli ? "yes" : "no");
-  // the colour changed in a running stream: tell LG's player now
-  if (loaded && smp_self && !memcmp(h.token, cur_token, sizeof cur_token)) {
-    hdr_cur = hdr_cfg;
-    memset(&hdr_cfg, 0, sizeof hdr_cfg);
-    hdr_apply(smp_self, "change");
+  if (!smp_ready(smp_self)) {
+    if (late >= 0)
+      rate_finish(0);
+    else
+      playback_rate.next = now + 50;
+    return;
   }
+  uint32_t desired = playback_rate.pending.desired;
+  char json[64];
+  snprintf(json, sizeof json, "{\"playRate\":%u.%03u,\"audioOutput\":true}", desired / 1000, desired % 1000);
+  if (!playback_rate.attempts) playback_rate.deadline = now + 500;
+  if (smp_setrate(smp_self, json))
+    rate_finish(desired);
+  else if (++playback_rate.attempts >= 5)
+    rate_finish(0);
+  else
+    playback_rate.next = now + 100;
 }
+// Pause only a loaded player. After a successful pause, allow Play even if
+// readiness changed. Resume without reapplying the playback rate.
+static void recover_message(int fd, struct cn_rate q) {
+  if (!refill_enabled || !smp_pause || !smp_play || q.desired > 1 || !control_available()) {
+    rate_result(fd, q, !q.desired);
+    return;
+  }
+  int pause = !q.desired;
+  if (pause != playback_rate.refill_paused &&
+      (pause ? smp_ready(smp_self) && smp_pause(smp_self) : smp_play(smp_self))) {
+    playback_rate.refill_paused = pause;
+    if (!pause) feed_resume();
+    playback_rate.prime_reports = 0;
+  }
+  rate_result(fd, q, !playback_rate.refill_paused);
+}
+static void rate_message(int fd, uint32_t type, const unsigned char *p, uint32_t len) {
+  struct cn_rate q;
+  if (len != sizeof q) {
+    shutdown(fd, SHUT_RDWR);
+    return;
+  }
+  memcpy(&q, p, sizeof q);
+  load_watch();
+  if (fd != cur_owner || !q.epoch || q.epoch != playback_rate.epoch || !q.id || q.applied ||
+      memcmp(q.token, cur_token, sizeof q.token) || playback_rate.pending.id) {
+    rate_result(fd, q, type == CN_RECOVER && !q.desired);
+    return;
+  }
+  if (type == CN_RECOVER) {
+    recover_message(fd, q);
+    return;
+  }
+  if (q.desired < 250 || q.desired > 2000 || !rate_available()) {
+    rate_result(fd, q, 0);
+    return;
+  }
+  if (q.desired == playback_rate.applied) {
+    rate_result(fd, q, playback_rate.applied);
+    return;
+  }
+  playback_rate.pending = q;
+  playback_rate.attempts = 0;
+  playback_rate.next = mono_ms();
+  playback_rate.deadline = playback_rate.next + 2000;
+  rate_tick();
+}
+
 static void stream_close(const char *why) {
+  feed_reset();
+  rate_reset();
   hold_end();
   // compressed audio state belongs to the stream; NDL frees its player object at unload
   load_failed = 0;
   smp_self = NULL;
   es_obj = NULL;
-  es_rewritten = 0;
   o_es_silent = 0;
   vol_reset();
   memset(&es_cur, 0, sizeof es_cur);
-  memset(&hdr_cur, 0, sizeof hdr_cur);
-  memset(&dovi_cur, 0, sizeof dovi_cur);
+  hdr_cur[0] = 0;
+  dovi_profile = 0;
   if (sf_api) {
     sf_close(why);
     loaded = 0;
@@ -1769,6 +1884,16 @@ static void stream_close(const char *why) {
   }
   cur_owner = -1;
   memset(cur_token, 0, sizeof cur_token);
+}
+
+static void stream_started(int fd, const struct cn_open *o) {
+  vframes = 0;
+  loaded = 1;
+  cur_owner = fd;
+  memcpy(cur_token, o->token, sizeof cur_token);
+  src_w = o->width;
+  src_h = o->height;
+  feed_silence = !o->audio_rate || o_es_silent;
 }
 
 // API 1 (webOS 4). A failed call ends hardware video for the rest of the session: CN_NOHW (zero length) goes to the
@@ -1848,10 +1973,10 @@ static void stream_open_old(int fd, const struct cn_open *o) {
     old_fail(fd, 0);
     return;
   }
-  cur_rate = o->audio_rate ? o->audio_rate : 48000;
-  int af = api1_rate(cur_rate);
+  int rate = o->audio_rate ? o->audio_rate : 48000;
+  int af = api1_rate(rate);
   if (!af) {
-    L("old NDL API: audio rate %d has no API 1 code", cur_rate);
+    L("old NDL API: audio rate %d has no API 1 code", rate);
     old_fail(fd, 0);
     return;
   }
@@ -1883,13 +2008,7 @@ static void stream_open_old(int fd, const struct cn_open *o) {
   old_aopen = 1;
 #undef OLD_CHECK
   L("old NDL API: open H.264 %dx%d audio=%d, area %d,%d %dx%d", o->width, o->height, o->audio_rate, x, y, w, h);
-  vframes = 0;
-  loaded = 1;
-  cur_owner = fd;
-  memcpy(cur_token, o->token, sizeof cur_token);
-  if (!o->audio_rate || o_es_silent) cur_rate = 0;  // video only (or compressed audio dropped): we feed silence
-  src_w = o->width;
-  src_h = o->height;
+  stream_started(fd, o);
 }
 // Tells the browser which video has the decoder now, and its size: only that video's box moves the TV's picture
 // (patch 0025).
@@ -1900,6 +2019,16 @@ static void tell_vsize(const struct cn_open *o) {
   } m = {CN_VSIZE, 24, o->width, o->height, {0, 0}};
   memcpy(m.token, o->token, sizeof m.token);
   send_msg(winid_fd, &m, sizeof m);
+}
+static const char *video_window(void) {
+  if (chrome_window_id[0]) return chrome_window_id;
+  return wayland_up() ? window_id : NULL;
+}
+static void place_stream(const struct cn_open *o) {
+  if (chrome_window_id[0] && winid_fd >= 0)
+    tell_vsize(o);
+  else
+    place_video();
 }
 // Where each video's box is (GEOM on webOS 4), by its token (patch 0025): a page can hold several videos.
 static struct cn_geom boxes[MAXC];
@@ -1919,7 +2048,57 @@ static void load_watch(void) {
   refuse(cur_owner);
   stream_close("player error");
 }
-static void stream_open(int fd, const struct cn_open *o) {
+// Preambles can interleave on different sockets, even for the same video token.
+// OpusHead is the only private audio data used by the formatter (up to 140 bytes).
+struct stream_metadata {
+  uint64_t hold_token[2];
+  int hold_set;  // PLAY 0 before OPEN on this socket
+  struct cn_audiocfg audio;
+  unsigned char opus[140];
+  struct cn_hdrcfg hdr;
+  struct cn_dovicfg dovi;
+};
+
+static void capture_audio(struct stream_metadata *m, const unsigned char *p, uint32_t len) {
+  struct cn_audiocfg *a = &m->audio;
+  a->codec = 0;
+  if (len < sizeof *a) return;
+  memcpy(a, p, sizeof *a);
+  if (a->codec != 2 || a->header_len > len - sizeof *a || a->header_len > sizeof m->opus)
+    a->header_len = 0;
+  if (a->header_len) memcpy(m->opus, p + sizeof *a, a->header_len);
+}
+
+static int set_hdr(const struct cn_hdrcfg *h) {
+  if (!hdr_ok || !h->transfer) return 0;
+  if (h->transfer != 16 && h->transfer != 18) {
+    L("hdr: transfer %d is not PQ or HLG", h->transfer);
+    return 0;
+  }
+  hdr_json(h, hdr_cur, sizeof hdr_cur);
+  L("hdr: %s, primaries %d, matrix %d, %s range, mastering display %s, light levels %s",
+    h->transfer == 16 ? "PQ" : "HLG", h->primaries, h->matrix, h->full_range ? "full" : "limited",
+    h->has_mdcv ? "yes" : "no (typical values)", h->has_clli ? "yes" : "no");
+  return 1;
+}
+
+// stream_close cleared the previous configuration. Apply only this OPEN's preamble.
+static void load_metadata(const struct stream_metadata *m, const struct cn_open *o) {
+  if (es_ok && o->audio_rate && m->audio.codec && !memcmp(m->audio.token, o->token, sizeof o->token))
+    es_audiocfg(&m->audio, m->opus);
+  if (!memcmp(m->hdr.token, o->token, sizeof o->token)) set_hdr(&m->hdr);
+  if (hdr_ok && m->dovi.profile && !memcmp(m->dovi.token, o->token, sizeof o->token)) {
+    int profile = m->dovi.profile;
+    if (profile == 5 || profile == 8) dovi_profile = profile;
+    L("dolby vision: profile %d%s", profile, dovi_profile ? "" : " not passed on");
+  }
+}
+
+static void stream_open(int fd,
+                        const struct cn_open *o,
+                        const struct stream_metadata *metadata,
+                        uint32_t epoch,
+                        uint32_t flags) {
   if (live_cfg.busy && !memcmp(live_cfg.token, o->token, sizeof o->token)) return;  // patch 0108: refused
   lost_remove(fd);
   closed_fd = -1;
@@ -1929,6 +2108,8 @@ static void stream_open(int fd, const struct cn_open *o) {
   }
   lost_tell(CN_BUSY);
   stream_close("reopen");
+  playback_rate.epoch = epoch;
+  playback_rate.hardware_rate = rate_enabled && epoch && (flags & 1);
   cur_playing = cur_played = 0;
   if (!ndl_ok) return;
   live = live_cfg.set && !memcmp(live_cfg.token, o->token, sizeof o->token);
@@ -1945,17 +2126,12 @@ static void stream_open(int fd, const struct cn_open *o) {
   start_ms = o->start_ms > 0 ? o->start_ms : 0;
   start_sub = start_mode ? 0 : start_ms;
   if (start_ms) L("stream starts at %lld ms", start_ms);
-  hold = smp_pause && hold_cfg.set && !memcmp(hold_cfg.token, o->token, sizeof o->token) ? HOLD_WAIT : HOLD_NO;
-  hold_cfg.set = 0;
-  // compressed audio: the AUDIOCFG the renderer sent just before this OPEN (sf_load_message / cn_smp_load put it in
-  // the load message)
-  if (es_cfg.codec && o->audio_rate && !memcmp(es_cfg.token, o->token, sizeof o->token)) es_cur = es_cfg;
-  // HDR and Dolby Vision: sent just before this OPEN and used once, so the same video's next stream plays without them
-  // unless they are sent again. cn_smp_load applies the HDR info after Load.
-  if (hdr_cfg.set && !memcmp(hdr_cfg.token, o->token, sizeof o->token)) hdr_cur = hdr_cfg;
-  memset(&hdr_cfg, 0, sizeof hdr_cfg);
-  if (dovi_cfg.profile && !memcmp(dovi_cfg.token, o->token, sizeof o->token)) dovi_cur = dovi_cfg;
-  memset(&dovi_cfg, 0, sizeof dovi_cfg);
+  if (smp_pause && smp_play && metadata->hold_set && !memcmp(metadata->hold_token, o->token, sizeof o->token)) {
+    pthread_mutex_lock(&hold_mu);
+    hold = HOLD_WAIT;
+    pthread_mutex_unlock(&hold_mu);
+  }
+  load_metadata(metadata, o);
   es_afeeds = 0;
   es_vol = 100;  // the renderer sends VOLUME right after its OPEN
   vol_reset();
@@ -1967,34 +2143,16 @@ static void stream_open(int fd, const struct cn_open *o) {
     o_es_silent = 1;
   }
   if (sf_mode != SF_OFF && !sf_bad) {
-    const char *wid = NULL;
-    if (sf_mode == SF_WINDOW) {
-      wid = chrome_window_id;
-      if (!wid[0]) {
-        if (!wayland_up()) {
-          refuse(fd);
-          return;
-        }
-        wid = window_id;
-      }
+    const char *wid = sf_mode == SF_WINDOW ? video_window() : NULL;
+    if (sf_mode == SF_WINDOW && !wid) {
+      refuse(fd);
+      return;
     }
     src_w = o->width;
     src_h = o->height;  // sf_open places the picture (sf_place)
     if (sf_open(o, wid)) {
-      vframes = 0;
-      loaded = 1;
-      cur_owner = fd;
-      memcpy(cur_token, o->token, sizeof cur_token);
-      cur_rate = o->audio_rate;
-      src_w = o->width;
-      src_h = o->height;
-      if (sf_mode == SF_WINDOW) {
-        if (chrome_window_id[0] && winid_fd >= 0) {
-          tell_vsize(o);
-        } else {
-          place_video();
-        }
-      }
+      stream_started(fd, o);
+      if (sf_mode == SF_WINDOW) place_stream(o);
       return;
     }
     sf_bad = 1;
@@ -2019,13 +2177,10 @@ static void stream_open(int fd, const struct cn_open *o) {
     stream_open_old(fd, o);
     return;
   }
-  const char *wid = chrome_window_id;
-  if (!wid[0]) {
-    if (!wayland_up()) {
-      refuse(fd);
-      return;
-    }
-    wid = window_id;
+  const char *wid = video_window();
+  if (!wid) {
+    refuse(fd);
+    return;
   }
   CRUMB("NDL_DirectMediaSetWindowId");
   int r = ndl_setwin(wid);
@@ -2045,7 +2200,7 @@ static void stream_open(int fd, const struct cn_open *o) {
   info.video.height = o->height;
   static const int rates[][2] = {{48000, 1}, {44100, 2}, {32000, 3}, {24000, 4},
                                  {16000, 5}, {12000, 6}, {8000, 7},  {22050, 8}};
-  cur_rate = o->audio_rate ? o->audio_rate : 48000;
+  int rate = o->audio_rate ? o->audio_rate : 48000;
   if (!live) {
     info.audio.pcm.type = 1;
     info.audio.pcm.format = "S16LE";
@@ -2053,13 +2208,13 @@ static void stream_open(int fd, const struct cn_open *o) {
     info.audio.pcm.channelMode = "stereo";
     info.audio.pcm.sampleRate = 1;
     for (unsigned i = 0; i < sizeof rates / sizeof rates[0]; i++) {
-      if (rates[i][0] == cur_rate) info.audio.pcm.sampleRate = rates[i][1];
+      if (rates[i][0] == rate) info.audio.pcm.sampleRate = rates[i][1];
     }
   }  // live video: no audio stream (type 0)
   CRUMB("NDL_DirectMediaLoad");
   int r3 = ndl_load(&info, load_cb);
   CRUMB(NULL);
-  if (es_cur.codec && !r3 && !es_rewritten) {
+  if (es_cur.codec && !r3 && !es_obj) {
     // NDL kept its game player (PCM only): drop the compressed audio and feed silence, as for a stream without audio
     L("compressed audio: the load stayed on NDL's game player, stream plays without sound");
     o_es_silent = 1;
@@ -2071,23 +2226,157 @@ static void stream_open(int fd, const struct cn_open *o) {
     stream_close("load failed");
     return;
   }
-  vframes = 0;
-  loaded = 1;
-  cur_owner = fd;
-  memcpy(cur_token, o->token, sizeof cur_token);
-  if (!o->audio_rate || o_es_silent) cur_rate = 0;  // video only: we feed silence
+  stream_started(fd, o);
   if (live) tell(fd, CN_LIVE);
-  src_w = o->width;
-  src_h = o->height;
-  if (chrome_window_id[0] && winid_fd >= 0) {
-    tell_vsize(o);
-  } else {
-    place_video();
-  }
+  place_stream(o);
 }
 
 static int vfails, afails;
-static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
+// Only the socket thread owns these queues. Keep packet bytes, never the
+// caller's read buffer or the transient bufferAddr in Starfish's JSON.
+struct feed_packet {
+  struct feed_packet *next;
+  long long pts;
+  unsigned size;
+  unsigned char data[];
+};
+struct feed_lane {
+  struct feed_packet *head, *tail;
+  long long next_try, blocked_since;
+  size_t drained;
+};
+static struct feed_lane lanes[2];  // audio, video
+static size_t feed_bytes, feed_count;
+
+// Account for pauses even when the event loop did not run during the pause.
+static void feed_resume(void) {
+  for (int i = 0; i < 2; i++)
+    if (lanes[i].head) lanes[i].next_try = lanes[i].blocked_since = mono_ms();
+}
+
+static void feed_pop(struct feed_lane *q) {
+  struct feed_packet *p = q->head;
+  q->head = p->next;
+  if (!q->head) q->tail = NULL;
+  feed_bytes -= p->size;
+  --feed_count;
+  free(p);
+}
+static void feed_reset(void) {
+  if (lanes[0].drained || lanes[1].drained || feed_count)
+    L("feed retry: audio=%zu video=%zu discarded=%zu", lanes[0].drained, lanes[1].drained, feed_count);
+  lanes[0].drained = lanes[1].drained = 0;
+  for (int i = 0; i < 2; i++)
+    while (lanes[i].head) feed_pop(&lanes[i]);
+}
+
+// Only report the first accepted packet or backpressure per track per
+// pause. Replies use the same ordered socket and CLOSE boundary as PLAY.
+static void prime_report(int video, int full) {
+  if (!playback_rate.refill_paused) return;
+  unsigned type = full ? (video ? CN_VIDEO_FULL : CN_AUDIO_FULL)
+                       : (video ? CN_VIDEO_FED : CN_AUDIO_FED);
+  unsigned bit = 1u << (type - CN_VIDEO_FED);
+  if (!(playback_rate.prime_reports & bit)) {
+    playback_rate.prime_reports |= bit;
+    tell(cur_owner, type);
+  }
+}
+
+static int feed_full(int video, void *data, unsigned size, long long pts) {
+  if (sf_api) return sf_send(video, data, size, pts);
+  ndl_feed_result = FEED_UNKNOWN;
+  int r = video ? ndl_vplay(data, size, pts) : ndl_aplay(data, size, pts);
+  if (ndl_feed_result == FEED_FULL) return 1;
+  if (ndl_feed_result == FEED_OK) prime_report(video, 0);
+  if (r && (video ? vfails++ : afails++) < 10)
+    L("%s play = %d (%s)", video ? "video" : "audio", r, ndl_err());
+  if (r && live) tell(cur_owner, CN_KEY);
+  if (video && (++vframes == 1 || vframes % 1500 == 0 || (live && vframes % 300 == 0))) {
+    int bl = -1;
+    if (ndl_vbuflen) ndl_vbuflen(&bl);
+    L("video frame %ld pts %lld size %u, render buffer %d", vframes, pts, size, bl);
+  }
+  return 0;
+}
+
+static void feed_stall(void) {
+  L("feed stalled: %zu packets, %zu bytes", feed_count, feed_bytes);
+  tell(cur_owner, CN_FEED_STALL);
+  closed_fd = cur_owner;
+  stream_close("feed stalled");
+}
+
+static void feed_submit(int video, void *data, unsigned size, long long pts) {
+  struct feed_lane *q = &lanes[video];
+  if (sf_api && video && !sf_tries++) sf_first_ms = mono_ms();
+  if (!q->head && !feed_full(video, data, size, pts)) return;
+  // Bound both payload and list overhead, including tiny audio packets.
+  if (size > (16u << 20) - feed_bytes || feed_count >= 512) {
+    feed_stall();
+    return;
+  }
+  struct feed_packet *p = malloc(sizeof *p + size);
+  if (!p) {
+    feed_stall();
+    return;
+  }
+  p->next = NULL;
+  p->pts = pts;
+  p->size = size;
+  memcpy(p->data, data, size);
+  if (q->tail) {
+    q->tail->next = p;
+  } else {
+    q->head = p;
+    q->blocked_since = mono_ms();
+    q->next_try = q->blocked_since + 5;
+  }
+  q->tail = p;
+  feed_bytes += size;
+  ++feed_count;
+  prime_report(video, 1);
+}
+
+static int media_wait(int timeout) {
+  if (!feed_count && !playback_rate.pending.id) return timeout;
+  long long now = mono_ms(), wake = now + timeout;
+  if (playback_rate.pending.id && playback_rate.next < wake) wake = playback_rate.next;
+  for (int i = 0; i < 2; i++)
+    if (lanes[i].head && lanes[i].next_try < wake) wake = lanes[i].next_try;
+  return wake > now ? (int)(wake - now) : 0;
+}
+
+// Service control messages first. Drain a bounded batch per track so a
+// full video queue cannot block audio, CLOSE, rate changes or Wayland.
+static void feed_tick(void) {
+  if (!feed_count) return;
+  for (int i = 0; i < 2; i++) {
+    struct feed_lane *q = &lanes[i];
+    if (!q->head || mono_ms() < q->next_try) continue;
+    for (int n = 0; q->head && n < 8; n++) {
+      struct feed_packet *p = q->head;
+      if (feed_full(i, p->data, p->size, p->pts)) {
+        long long now = mono_ms();
+        int paused = !cur_playing || playback_rate.refill_paused;
+        // Let the webOS 3 load watchdog decide whether hardware is available.
+        int loading = sf_api && sf_guard && !sf_ready;
+        if (!paused && (loading ? now - q->blocked_since > SF_LOAD_TIMEOUT_MS
+                                : now - q->blocked_since >= 2000)) {
+          feed_stall();
+          return;
+        }
+        q->next_try = now + (paused ? 50 : 5);
+        break;
+      }
+      ++q->drained;
+      feed_pop(q);
+      q->blocked_since = mono_ms();
+    }
+  }
+}
+
+static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len, struct stream_metadata *m) {
   static int16_t silence[1600 * 2];
   switch (type) {
     case CN_OPEN:
@@ -2096,7 +2385,16 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
       if (len >= sizeof(struct cn_open)) {
         struct cn_open o;
         memcpy(&o, p, sizeof o);
-        stream_open(fd, &o);
+        uint32_t epoch = 0, flags = 0;
+        const unsigned char *extension = p + sizeof o;
+        if (rate_enabled && len == sizeof o + sizeof epoch) {
+          memcpy(&epoch, extension, sizeof epoch);
+          flags = 1;  // Original rate-only OPEN.
+        } else if ((rate_enabled || refill_enabled) && len == sizeof o + sizeof epoch + sizeof flags) {
+          memcpy(&epoch, extension, sizeof epoch);
+          memcpy(&flags, extension + sizeof epoch, sizeof flags);
+        }
+        stream_open(fd, &o, m, epoch, flags);
       }
       break;
     case CN_VIDEO:
@@ -2125,30 +2423,19 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
         hidden = 0;
       pts = pts > start_sub ? pts - start_sub : 0;
       if (type == CN_AUDIO && o_es_silent) break;  // compressed audio this stream's player can't take
-      if (sf_api) {
-        sf_send(type == CN_VIDEO, p + 8, len - 8, pts);
-        sf_watch();
-        break;
-      }  // (no silence added on this path)
-      if (ndl_mode == 1) {  // API 1: no pts, and a failed call ends the session's hardware video (old_fail)
-        if (old_play(fd, type == CN_VIDEO, p + 8, len - 8, pts) && type == CN_VIDEO && !cur_rate)
+      if (!sf_api && ndl_mode == 1) {  // API 1: no pts, and a failed call ends the session's hardware video (old_fail)
+        if (old_play(fd, type == CN_VIDEO, p + 8, len - 8, pts) && type == CN_VIDEO && feed_silence)
           old_play(fd, 0, silence, sizeof silence, pts);
         break;
       }
-      if (live && type == CN_VIDEO) {  // shown on arrival: time counts from the first frame, always forward
+      if (!sf_api && live && type == CN_VIDEO) {  // shown on arrival: time counts from the first frame, always forward
         if (!live_t0) live_t0 = vfeed_ms;
         live_pts = pts = vfeed_ms - live_t0 > live_pts ? vfeed_ms - live_t0 : live_pts + (vframes > 0);
       }
-      int r = type == CN_VIDEO ? ndl_vplay(p + 8, len - 8, pts) : ndl_aplay(p + 8, len - 8, pts);
-      if (r && (type == CN_VIDEO ? vfails++ : afails++) < 10)
-        L("%s play = %d (%s)", type == CN_VIDEO ? "video" : "audio", r, ndl_err());
-      if (r && live) tell(fd, CN_KEY);
-      if (type == CN_VIDEO && !live && !cur_rate && !before) ndl_aplay(silence, sizeof silence, pts);
-      if (type == CN_VIDEO && (++vframes == 1 || vframes % 1500 == 0 || (live && vframes % 300 == 0))) {
-        int bl = -1;
-        if (ndl_vbuflen) ndl_vbuflen(&bl);
-        L("video frame %ld pts %lld size %u, render buffer %d", vframes, pts, len - 8, bl);
-      }
+      feed_submit(type == CN_VIDEO, p + 8, len - 8, pts);
+      if (sf_api) sf_watch();
+      else if (loaded && type == CN_VIDEO && !live && feed_silence && !before)
+        feed_submit(0, silence, sizeof silence, pts);
       break;
     }
     case CN_WINID:
@@ -2164,6 +2451,11 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
         stream_close("close");
         closed_fd = fd;
       }  // a seek, or the end (client_drop)
+      if (len == 16 + sizeof(uint32_t)) {
+        // Order old ownership notifications before the next ASK or OPEN.
+        lost_remove(fd);
+        tell(fd, CN_CLOSE);
+      }
       break;
     case CN_SRC: {
       struct {
@@ -2180,19 +2472,30 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
     case CN_LIVE: live_message(fd, p, len); break;
     case CN_ASK: ask_message(fd, p, len); break;
     case CN_STATE: state_message(fd, p, len); break;
-    case CN_AUDIOCFG: es_audiocfg(p, len); break;
-    case CN_HDR: hdr_message(p, len); break;
-    case CN_DOVI: dovi_message(p, len); break;
+    case CN_AUDIOCFG: capture_audio(m, p, len); break;
+    case CN_HDR:
+      m->hdr.transfer = 0;
+      if (len >= sizeof m->hdr) memcpy(&m->hdr, p, sizeof m->hdr);
+      if (fd == cur_owner && loaded && smp_self && !memcmp(m->hdr.token, cur_token, sizeof cur_token) &&
+          set_hdr(&m->hdr))
+        hdr_apply(smp_self, "change");
+      break;
+    case CN_DOVI:
+      m->dovi.profile = 0;
+      if (len >= sizeof m->dovi) memcpy(&m->dovi, p, sizeof m->dovi);
+      break;
+    case CN_PLAY_RATE:
+    case CN_RECOVER: rate_message(fd, type, p, len); break;
     case CN_PLAY: {
       int32_t on;
       if (len < 20) break;
       memcpy(&on, p + 16, sizeof on);
       if (!on) {
-        memcpy(hold_cfg.token, p, sizeof hold_cfg.token);
-        hold_cfg.set = 1;
+        memcpy(m->hold_token, p, sizeof m->hold_token);
+        m->hold_set = 1;
         break;
       }
-      hold_cfg.set = 0;
+      m->hold_set = 0;
       if (loaded && fd == cur_owner && !memcmp(p, cur_token, 16)) hold_release();
       break;
     }
@@ -2241,6 +2544,7 @@ static struct client {
   int fd;
   unsigned char *buf;
   size_t n, cap;
+  struct stream_metadata metadata;
 } cl[MAXC];
 static void client_drop(struct client *c) {
   lost_remove(c->fd);
@@ -2262,44 +2566,50 @@ static void client_drop(struct client *c) {
   c->fd = -1;
 }
 static void client_read(struct client *c) {
-  for (;;) {
-    if (c->cap - c->n < 65536) {
-      size_t nc = c->cap ? c->cap * 2 : 262144;
-      unsigned char *nb = realloc(c->buf, nc);
-      if (!nb) {
-        client_drop(c);
-        return;
-      }
-      c->buf = nb;
-      c->cap = nc;
-    }
-    ssize_t r = read(c->fd, c->buf + c->n, c->cap - c->n);
-    if (r == 0) {
+  // One bounded read per poll turn so a busy sender cannot starve the
+  // other clients or the decoder retries. Retain any partial message.
+  const size_t chunk = 65536;
+  if (c->cap - c->n < chunk) {
+    size_t nc = c->cap ? c->cap * 2 : 262144;
+    unsigned char *nb = realloc(c->buf, nc);
+    if (!nb) {
       client_drop(c);
       return;
     }
-    if (r < 0) {
-      if (errno == EINTR) continue;
-      if (errno != EAGAIN) client_drop(c);
-      break;
-    }
-    c->n += r;
-    size_t off = 0;
-    while (c->n - off >= sizeof(struct cn_hdr)) {
-      struct cn_hdr h;
-      memcpy(&h, c->buf + off, sizeof h);
-      if (h.len > 64 << 20) {
-        L("bad message len %u", h.len);
-        client_drop(c);
-        return;
-      }
-      if (c->n - off - sizeof h < h.len) break;
-      on_msg(c->fd, h.type, c->buf + off + sizeof h, h.len);
-      off += sizeof h + h.len;
-    }
-    memmove(c->buf, c->buf + off, c->n - off);
-    c->n -= off;
+    c->buf = nb;
+    c->cap = nc;
   }
+  ssize_t r = read(c->fd, c->buf + c->n, chunk);
+  if (r == 0) {
+    client_drop(c);
+    return;
+  }
+  if (r < 0) {
+    if (errno != EINTR && errno != EAGAIN) client_drop(c);
+    return;
+  }
+  c->n += r;
+  size_t off = 0;
+  while (c->n - off >= sizeof(struct cn_hdr)) {
+    struct cn_hdr h;
+    memcpy(&h, c->buf + off, sizeof h);
+    if (h.len > 64 << 20) {
+      L("bad message len %u", h.len);
+      client_drop(c);
+      return;
+    }
+    if (c->n - off - sizeof h < h.len) break;
+    on_msg(c->fd, h.type, c->buf + off + sizeof h, h.len, &c->metadata);
+    if (h.type == CN_OPEN || h.type == CN_CLOSE || h.type == CN_VIDEO || h.type == CN_AUDIO) {
+      c->metadata.hold_set = 0;
+      c->metadata.audio.codec = 0;
+      c->metadata.hdr.transfer = 0;
+      c->metadata.dovi.profile = 0;
+    }
+    off += sizeof h + h.len;
+  }
+  memmove(c->buf, c->buf + off, c->n - off);
+  c->n -= off;
 }
 
 // ---- TV too old? ----
@@ -3610,8 +3920,27 @@ static void setup_player(const char *opts, int sf_found) {
   } else
     es_setup_direct(opts);
   int buffered = sf_mode != SF_OFF || (ndl_mode == 2 && smp_buffer && smp_has_feed());
-  if (buffered && start_mode == 1) hold_setup(opts);
+  if (buffered && start_mode == 1) hold_enabled = hold_setup(opts);
   if (buffered) setenv("CN_MEDIA_BUFFERED", "1", 1);
+  setenv("CN_NDL_CLOSE_ACK", "1", 1);
+  const char *override = getenv("CN_NDL_RATE");
+  const char *refill = getenv("CN_NDL_REFILL");
+  int control = buffered && ndl_mode == 2 && sf_mode == SF_OFF &&
+                player_sym((void **)&smp_ready, "_ZN17StarfishMediaAPIs15isLoadCompletedEv");
+  // Keep the stock 1x load options unless hardware speed was requested.
+  int want_rate = override ? !strcmp(override, "1") : opt_word(opts, "ndl-rate=on");
+  rate_enabled = control && want_rate && !opt_word(opts, "ndl-rate=off") &&
+                 player_sym((void **)&smp_setrate, "_ZN17StarfishMediaAPIs11SetPlayRateEPKc");
+  refill_enabled = control && !opt_word(opts, "ndl-refill=off") && (!refill || strcmp(refill, "0")) && pause_symbols();
+  setenv("CN_NDL_PRIME", refill_enabled && !opt_word(opts, "ndl-prime=off") ? "1" : "0", 1);
+  if (refill_enabled)
+    setenv("CN_NDL_REFILL", "1", 1);
+  else
+    unsetenv("CN_NDL_REFILL");
+  if (rate_enabled)
+    setenv("CN_NDL_RATE", "1", 1);
+  else
+    unsetenv("CN_NDL_RATE");
   // patch 0108: live video needs NDL API 2's own player (webOS 5+)
   if (ndl_mode == 2 && sf_mode == SF_OFF && !strstr(opts, "live=off"))
     setenv("CN_MEDIA_LIVE", "1", 1);
@@ -3777,7 +4106,7 @@ static void serve(int ls) {
       pf[n].events = POLLIN;
       cmap[n++] = i;
     }
-  int r = poll(pf, n, vol_wait());
+  int r = poll(pf, n, media_wait(vol_wait()));
   if (r < 0) return;
   vol_answer();
   sf_watch();
@@ -3811,9 +4140,15 @@ static void serve(int ls) {
         window_id[0] = 0;
       }
     } else {
-      client_read(&cl[cmap[k]]);
+      struct client *client = &cl[cmap[k]];
+      if (pf[k].revents & (POLLHUP | POLLERR | POLLNVAL))
+        client_drop(client);
+      else
+        client_read(client);
     }
   }
+  rate_tick();
+  feed_tick();
 }
 
 // Keeps Chrome's last words after an early end: the next start truncates browser.log and media.log, so they also go to
@@ -3920,6 +4255,9 @@ int main(int argc, char **argv) {
   if (ls < 0) {
     unsetenv("CN_MEDIA_LIVE");
     unsetenv("CN_MEDIA_SOCK");
+    unsetenv("CN_NDL_RATE");
+    unsetenv("CN_NDL_REFILL");
+    unsetenv("CN_NDL_PRIME");
     ndl_mode = 0;
   } else {
     setup_player(opts, sf_found);

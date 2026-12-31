@@ -1,0 +1,139 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MSE refill and seek</title>
+<style>body { background:#171717; color:white; font:24px sans-serif } video { width:60vw } button { font:inherit }</style>
+<video muted playsinline></video>
+<button autofocus>Run</button>
+<button id="tracks">Separate tracks</button>
+<pre></pre>
+<script>
+const video = document.querySelector("video");
+const run = document.querySelector("button");
+const separate = document.querySelector("#tracks");
+const log = document.querySelector("pre");
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function until(label, ready) {
+  const end = performance.now() + 12000;
+  while (!ready()) {
+    if (video.error) throw Error(video.error.message || video.error.code);
+    if (performance.now() > end) throw Error(label + " timed out at " + video.currentTime);
+    await sleep(30);
+  }
+  log.textContent += label + " at " + video.currentTime.toFixed(3) + " s\n";
+}
+
+async function test() {
+  const response = await fetch("refill.mp4");
+  if (!response.ok) throw Error("Missing refill.mp4");
+  const file = new DataView(await response.arrayBuffer());
+  const ends = [];
+  for (let i = 0; i < file.byteLength;) {
+    const size = file.getUint32(i);
+    if (size < 8 || i + size > file.byteLength) throw Error("Invalid MP4 box");
+    if (file.getUint32(i + 4) === 0x6d646174) ends.push(i + size); // mdat
+    i += size;
+  }
+  if (ends.length !== 3) throw Error("Expected three fragments");
+
+  const media = new MediaSource();
+  video.src = URL.createObjectURL(media);
+  await until("Source open", () => media.readyState === "open");
+  URL.revokeObjectURL(video.src);
+  const buffer = media.addSourceBuffer('video/mp4; codecs="avc1.4d401f, mp4a.40.2"');
+  async function append(index) {
+    buffer.appendBuffer(file.buffer.slice(ends[index - 1] || 0, ends[index]));
+    await until("Appended fragment " + (index + 1), () => !buffer.updating);
+  }
+
+  await append(0);
+  video.play().catch(error => { log.textContent += error.message + "\n"; });
+  await until("First gap", () => video.currentTime > 3.8 && video.readyState < 3);
+  await sleep(1200);
+  await append(1);
+  // A short fragment may not clear the browser's buffering threshold.
+  const end = buffer.buffered.end(0);
+  if (end < 4.5) {
+    await sleep(1200);
+    log.textContent += video.currentTime > 4.2 ? "Short refill played\n" : "Still buffering\n";
+  } else {
+    await until("Second gap", () => video.currentTime > end - 0.15 && video.readyState < 3);
+  }
+  await sleep(1200);
+  await append(2);
+  await until("Playing after both gaps", () => video.readyState >= 3 && video.currentTime > end + 1.8);
+  video.currentTime = 1;
+  await until("Playing after backward seek", () =>
+    !video.seeking && video.currentTime > 3 && video.currentTime < 4);
+}
+
+// Give each track its own append window. Keep the stream open so the
+// renderer must distinguish an empty track from end of playback.
+async function tracks() {
+  const [normal, long, audio] = await Promise.all(
+    ["video.mp4", "long.mp4", "audio.mp4"].map(async name => {
+      const response = await fetch(name);
+      if (!response.ok) throw Error("Missing " + name);
+      return response.arrayBuffer();
+    }));
+
+  async function gap(label, clip, videoEnd, audioEnd, late = false) {
+    const media = new MediaSource();
+    video.src = URL.createObjectURL(media);
+    await until(label, () => media.readyState === "open");
+    URL.revokeObjectURL(video.src);
+    const v = media.addSourceBuffer('video/mp4; codecs="avc1.4d401f"');
+    const a = media.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+    async function append(buffer, bytes, end) {
+      buffer.appendWindowEnd = end;
+      buffer.appendBuffer(bytes);
+      await until("Appended", () => !buffer.updating);
+      if (!buffer.buffered.length || Math.abs(buffer.buffered.end(0) - end) > 0.05)
+        throw Error("Unexpected track length for " + label);
+    }
+
+    await append(v, clip, videoEnd);
+    await append(a, audio, audioEnd);
+    video.play().catch(error => { log.textContent += error.message + "\n"; });
+    await until("Playing", () => video.currentTime > 2);
+    if (late) {
+      await until("Past missing frames", () => video.currentTime > 6);
+      v.appendWindowEnd = 5;
+      v.appendWindowStart = 4;
+      await append(v, clip, 5);
+    }
+    await until("Waiting", () => video.readyState < 3);
+    const stopped = video.currentTime;
+    await sleep(450);
+    if (Math.abs(video.currentTime - stopped) > 0.1)
+      throw Error("Clock advanced during " + label);
+    video.pause();
+    return stopped;
+  }
+
+  const tail = await gap("Buffered audio", normal, 4, 4.45);
+  if (Math.abs(tail - 4.45) > 0.2) throw Error("Lost buffered audio");
+  const frame = await gap("Long frame", long, 7, 4);
+  if (Math.abs(frame - 4) > 0.2) throw Error("Video ran past missing audio");
+  const control = await gap("Video gap", normal, 4, 12);
+  const late = await gap("Late frames", normal, 4, 12, true);
+  if (Math.abs(late - control) > 0.25) throw Error("Late frames extended playback");
+}
+
+async function check(button, scenario) {
+  run.disabled = separate.disabled = true;
+  log.textContent = "";
+  try {
+    await scenario();
+    log.textContent += "PASS";
+  } catch (error) {
+    log.textContent += "FAIL " + error;
+  } finally {
+    video.pause();
+    run.disabled = separate.disabled = false;
+    button.focus();
+  }
+}
+run.onclick = () => check(run, test);
+separate.onclick = () => check(separate, tracks);
+</script>
