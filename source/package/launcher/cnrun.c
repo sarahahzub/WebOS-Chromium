@@ -780,8 +780,9 @@ static void hold_begin(void *obj) {
 static void hold_shown(void) {  // LG's thread: the player reported a position
   pthread_mutex_lock(&hold_mu);
   if (hold == HOLD_WAIT && hold_obj) {
-    hold = HOLD_PAUSED;
-    L("paused video: picture is there, pause = %d", smp_pause(hold_obj));
+    int paused = smp_pause(hold_obj);
+    if (paused) hold = HOLD_PAUSED;
+    L("paused video: picture is there, pause = %d", paused);
   }
   pthread_mutex_unlock(&hold_mu);
 }
@@ -807,11 +808,9 @@ static void hold_on_state(int playing) {
   pthread_mutex_lock(&hold_mu);
   if (!hold) {
     int shown = __atomic_load_n(&vol_seen, __ATOMIC_ACQUIRE) & VOL_PLAYING;
-    if (shown && !smp_pause(smp_self)) {
-      pthread_mutex_unlock(&hold_mu);
-      return;
-    }
-    hold = shown ? HOLD_PAUSED : HOLD_WAIT;
+    // If LG isn't ready yet, keep the preview muted and retry on position.
+    int paused = shown && smp_pause(smp_self);
+    hold = paused ? HOLD_PAUSED : HOLD_WAIT;
     hold_obj = smp_self;
     smp_volume(hold_obj, 0, "paused");
     tell(cur_owner, CN_HOLD_PENDING);
