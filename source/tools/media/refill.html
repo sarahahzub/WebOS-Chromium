@@ -4,10 +4,12 @@
 <style>body { background:#171717; color:white; font:24px sans-serif } video { width:60vw } button { font:inherit }</style>
 <video muted playsinline></video>
 <button autofocus>Run</button>
+<button id="tracks">Separate tracks</button>
 <pre></pre>
 <script>
 const video = document.querySelector("video");
 const run = document.querySelector("button");
+const separate = document.querySelector("#tracks");
 const log = document.querySelector("pre");
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -65,18 +67,73 @@ async function test() {
     !video.seeking && video.currentTime > 3 && video.currentTime < 4);
 }
 
-run.onclick = async () => {
-  run.disabled = true;
+// Give each track its own append window. Keep the stream open so the
+// renderer must distinguish an empty track from end of playback.
+async function tracks() {
+  const [normal, long, audio] = await Promise.all(
+    ["video.mp4", "long.mp4", "audio.mp4"].map(async name => {
+      const response = await fetch(name);
+      if (!response.ok) throw Error("Missing " + name);
+      return response.arrayBuffer();
+    }));
+
+  async function gap(label, clip, videoEnd, audioEnd, late = false) {
+    const media = new MediaSource();
+    video.src = URL.createObjectURL(media);
+    await until(label, () => media.readyState === "open");
+    URL.revokeObjectURL(video.src);
+    const v = media.addSourceBuffer('video/mp4; codecs="avc1.4d401f"');
+    const a = media.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+    async function append(buffer, bytes, end) {
+      buffer.appendWindowEnd = end;
+      buffer.appendBuffer(bytes);
+      await until("Appended", () => !buffer.updating);
+      if (!buffer.buffered.length || Math.abs(buffer.buffered.end(0) - end) > 0.05)
+        throw Error("Unexpected track length for " + label);
+    }
+
+    await append(v, clip, videoEnd);
+    await append(a, audio, audioEnd);
+    video.play().catch(error => { log.textContent += error.message + "\n"; });
+    await until("Playing", () => video.currentTime > 2);
+    if (late) {
+      await until("Past missing frames", () => video.currentTime > 6);
+      v.appendWindowEnd = 5;
+      v.appendWindowStart = 4;
+      await append(v, clip, 5);
+    }
+    await until("Waiting", () => video.readyState < 3);
+    const stopped = video.currentTime;
+    await sleep(450);
+    if (Math.abs(video.currentTime - stopped) > 0.1)
+      throw Error("Clock advanced during " + label);
+    video.pause();
+    return stopped;
+  }
+
+  const tail = await gap("Buffered audio", normal, 4, 4.45);
+  if (Math.abs(tail - 4.45) > 0.2) throw Error("Lost buffered audio");
+  const frame = await gap("Long frame", long, 7, 4);
+  if (Math.abs(frame - 4) > 0.2) throw Error("Video ran past missing audio");
+  const control = await gap("Video gap", normal, 4, 12);
+  const late = await gap("Late frames", normal, 4, 12, true);
+  if (Math.abs(late - control) > 0.25) throw Error("Late frames extended playback");
+}
+
+async function check(button, scenario) {
+  run.disabled = separate.disabled = true;
   log.textContent = "";
   try {
-    await test();
+    await scenario();
     log.textContent += "PASS";
   } catch (error) {
     log.textContent += "FAIL " + error;
   } finally {
     video.pause();
-    run.disabled = false;
-    run.focus();
+    run.disabled = separate.disabled = false;
+    button.focus();
   }
-};
+}
+run.onclick = () => check(run, test);
+separate.onclick = () => check(separate, tracks);
 </script>

@@ -44,15 +44,30 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
  struct State {
    uint64_t token[2];
    int32_t playing, played;
-@@ -346,6 +364,7 @@
+@@ -335,9 +353,9 @@
+   return std::abs(rate - 1.0) < 0.11 ? 1.0 : rate;
+ }
+
+-// The page's clock. It runs with the wall clock while the video plays, but
+-// never more than kMaxAhead past the newest frame the demuxer has given:
+-// without data it stands still, and it goes on from there when data arrives.
++// The page clock advances up to the video limit. Buffered sound can extend
++// that limit through a brief gap in video. After a stall the clock resumes
++// at the last playable position.
+ // media::Renderer::GetMediaTime() may be called on any thread, hence the lock.
+ class MediaClock {
+  public:
+@@ -346,7 +364,9 @@
      base::AutoLock hold(lock_);
      ChangeSpeed();
      started_ = true;
 +    published_ = t;
      limit_ = t;
++    video_gap_ = {};
      Set(t);
    }
-@@ -354,9 +373,13 @@
+   void Stop() {
+@@ -354,9 +374,13 @@
      Set(NowLocked());
      started_ = false;
    }
@@ -67,7 +82,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      playing_ = playing;
    }
    // The media plays at `speed` from the media time `from` on.
-@@ -369,6 +392,32 @@
+@@ -369,6 +393,32 @@
        ChangeSpeed();
      }
    }
@@ -100,7 +115,53 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    // Whether a change of the speed lies ahead.
    bool WillChange() {
      base::AutoLock hold(lock_);
-@@ -400,10 +449,10 @@
+@@ -380,13 +430,42 @@
+     NowLocked();
+     return t < change_at_ ? speed_ : next_speed_;
+   }
+-  // The demuxer has given a frame for the time `t`.
+-  void HasDataUntil(base::TimeDelta t) {
++  // Unknown durations need some headroom. A known last frame must not
++  // advance currentTime past its end while the next read is pending.
++  void HasDataUntil(base::TimeDelta t, base::TimeDelta duration = {}) {
+     base::AutoLock hold(lock_);
+     Set(NowLocked());
+-    limit_ = std::max(limit_, t + kMaxAhead);
++    if (!duration.is_positive() || duration.is_max())
++      duration = base::Milliseconds(300);
++    // Frames arriving entirely behind playback do not end underflow.
++    const auto end = t + duration;
++    if (end > media_)
++      video_gap_ = {};
++    limit_ = std::max(limit_, end);
+   }
+   void HasAllData() { HasDataUntil(base::TimeDelta::Max()); }
++  // Match RendererImpl's video underflow grace while sound is available.
++  void FollowAudio(base::TimeDelta audio_end, base::TimeDelta video_end) {
++    base::AutoLock hold(lock_);
++    const auto now = NowLocked();
++    if (audio_end <= now)
++      return;
++    // After a rate change only the remaining wall time scales with speed.
++    auto until = std::min(audio_end, video_end);
++    if (now >= video_end) {
++      const auto wall = base::TimeTicks::Now();
++      if (video_gap_.is_null())
++        video_gap_ = wall - (now - video_end) / speed_;
++      const auto left = base::Seconds(3) - (wall - video_gap_);
++      until = std::min(audio_end, now + std::max(left, base::TimeDelta()) * speed_);
++    } else if (until <= limit_) {
++      return;
++    }
++    if (until != limit_) {
++      Set(now);
++      limit_ = until;
++    }
++  }
+   base::TimeDelta Now() {
+     base::AutoLock hold(lock_);
+     return NowLocked();
+@@ -400,24 +479,27 @@
      }
      return (change_at_ - now) / speed_ + (t - change_at_) / next_speed_;
    }
@@ -114,7 +175,8 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    }
 
   private:
-@@ -412,12 +461,17 @@
+-  static constexpr base::TimeDelta kMaxAhead = base::Milliseconds(300);
+-
    void Set(base::TimeDelta media) EXCLUSIVE_LOCKS_REQUIRED(lock_) {
      media_ = media;
      wall_ = base::TimeTicks::Now();
@@ -132,7 +194,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      if (!started_ || !playing_) {
        return media_;
      }
-@@ -429,12 +483,7 @@
+@@ -429,12 +511,7 @@
        ChangeSpeed();
        t = media_ + (wall - wall_) * speed_;
      }
@@ -146,16 +208,17 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    }
 
    base::Lock lock_;
-@@ -447,6 +496,8 @@
+@@ -447,6 +524,9 @@
    base::TimeDelta media_ GUARDED_BY(lock_);  // the media time at `wall_`
    base::TimeTicks wall_ GUARDED_BY(lock_);
    base::TimeDelta limit_ GUARDED_BY(lock_);
 +  base::TimeDelta published_ GUARDED_BY(lock_);
 +  base::TimeTicks playing_since_ GUARDED_BY(lock_);
++  base::TimeTicks video_gap_ GUARDED_BY(lock_);
  };
 
  class CnNdlRenderer : public media::Renderer {
-@@ -455,22 +506,19 @@
+@@ -455,22 +535,19 @@
                  scoped_refptr<base::SequencedTaskRunner> task_runner,
                  media::VideoRendererSink* sink,
                  media::MediaLog* media_log,
@@ -181,7 +244,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    }
 
    void Initialize(media::MediaResource* resource,
-@@ -497,7 +545,7 @@
+@@ -497,7 +574,7 @@
      }
      audio_config_ = audio_->audio_decoder_config();
      const bool dolby = IsDolby(audio_config_.codec());
@@ -190,7 +253,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
        LOG(ERROR) << "cn-ndl: audio "
                   << media::GetCodecName(audio_config_.codec())
                   << " to the TV's decoder, "
-@@ -565,6 +613,7 @@
+@@ -565,6 +642,7 @@
        fallback_->Flush(std::move(cb));
        return;
      }
@@ -198,7 +261,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      ++gen_;
      started_ = false;
      clock_.Stop();
-@@ -575,8 +624,8 @@
+@@ -575,8 +653,8 @@
      stretcher_.reset();
      audio_anchored_ = false;
      video_eos_ = audio_eos_ = ended_ = false;
@@ -209,7 +272,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      if (have_enough_) {
        have_enough_ = false;
        client_->OnBufferingStateChange(media::BUFFERING_HAVE_NOTHING,
-@@ -594,6 +643,12 @@
+@@ -594,6 +672,12 @@
    void StartPlayingFrom(base::TimeDelta t) override {
      if (fallback_mode_) {
        fallback_->StartPlayingFrom(t);
@@ -222,7 +285,12 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
        return;
      }
      if (audio_changed_ && !TakeAudioConfig()) {
-@@ -611,31 +666,36 @@
+@@ -607,35 +691,40 @@
+     starved_at_ = base::TimeTicks();
+     clock_.Start(t);
+     open_wall_ = base::TimeTicks::Now();
+-    last_video_ts_ = last_audio_end_ = t;
++    last_video_end_ = last_video_ts_ = last_audio_end_ = t;
      AskOrOpen(std::min<base::TimeDelta>(t, base::Seconds(60)));
      RequestVideo();
      Pump();
@@ -268,7 +336,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
        played_ = true;
        if (started_ && asking_) {
          OpenNow();
-@@ -648,14 +708,21 @@
+@@ -648,14 +737,21 @@
        Restart();
        return;
      }
@@ -283,7 +351,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +      stable_from_.reset();
 +      prime_.ready_since = base::TimeTicks();
 +    }
-+    clock_.SetPlaying(playing_ && refill_since_.is_null());
++    clock_.SetPlaying(playing_ && !waiting_for_audio_ && refill_since_.is_null());
 +    if (playing_ && !wall_runs_) {
        wall_runs_ = true;
        if (held_) {
@@ -294,7 +362,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
          SendPlay(1);
        }
      }
-@@ -666,6 +733,9 @@
+@@ -666,6 +762,9 @@
          false;  // resumes at a new place on LG's timeline (AudioPtsMs)
      if (started_) {
        SendState(kState);
@@ -304,7 +372,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      }
    }
 
-@@ -683,7 +753,7 @@
+@@ -683,7 +782,7 @@
    }
 
    base::TimeDelta GetMediaTime() override {
@@ -313,7 +381,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    }
 
    void OnTracksChanged(media::DemuxerStream::Type type,
-@@ -797,9 +867,266 @@
+@@ -797,9 +896,277 @@
      return true;
    }
 
@@ -323,7 +391,8 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +  void ResetCommands() {
 +    stable_from_.reset();
 +    pending_rate_.reset();
-+    if (!refill_since_.is_null()) {
++    if (waiting_for_audio_ || !refill_since_.is_null()) {
++      waiting_for_audio_ = false;
 +      refill_since_ = base::TimeTicks();
 +      clock_.SetPlaying(playing_);
 +    }
@@ -334,6 +403,8 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +
 +  void FinishRefill(bool resumed, base::TimeDelta delay) {
 +    if (resumed) {
++      if (prime_.has_video)
++        refill_armed_ = true;
 +      // Remove only the interval for which LG was stopped. Both the
 +      // software and hardware speed paths map packet PTS via open_wall_.
 +      // Count stable playback from PLAY, excluding the time spent paused.
@@ -376,6 +447,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +
 +  bool VideoPrimed() {
 +    return video_eos_ || prime_.video.status == PrimeTrack::kFull ||
++           (prime_.has_video && clock_.Until(last_video_end_) >= kPrimeAhead) ||
 +           (refill_armed_ && clock_.Until(last_video_ts_) >= kPrimeAhead);
 +  }
 +
@@ -392,7 +464,6 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +    RequestAudio();
 +    if (pending_rate_)
 +      return false;
-+
 +    const auto now = base::TimeTicks::Now();
 +    // A demuxer callback can run before Tick after a long scheduling delay.
 +    // Read any feedback already waiting before declaring a decoder timeout.
@@ -401,7 +472,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +      if (!started_ || refill_since_.is_null())
 +        return false;
 +    }
-+    const bool video = prime_.video.Ready(video_eos_);
++    const bool video = prime_.video.Ready(video_eos_ || prime_.has_video);
 +    const bool audio = !audio_ || drop_audio_ || prime_.has_audio ||
 +                       prime_.audio.Ready(audio_eos_ && !AudioQueued());
 +    if (!playing_ || !prime_refill_) {
@@ -433,18 +504,24 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +    return true;
 +  }
 +
-+  void CheckUnderflow() {
-+    // At the video clock limit, audio can still be queued or inside NDL.
-+    // Only a new video packet arms the next pause, even if reordered.
++  void CheckUnderflow(bool stalled_audio) {
++    // The other track can still be queued or inside NDL.
++    // Re-arm on new video or continued playback of a long frame.
 +    if (hardware_refill_ && refill_armed_ && !lost_ && !held_ &&
-+        !pending_rate_ && video_read_pending_ && audio_ && !drop_audio_ &&
++        !pending_rate_ && audio_ && !drop_audio_ &&
 +        (have_enough_ || !starved_at_.is_null()) && clock_.Now() > start_ts_) {
 +      prime_ = {};
++      waiting_for_audio_ = false;
 +      refill_armed_ = false;
 +      refill_audio_end_ = last_audio_end_;
 +      refill_since_ = base::TimeTicks::Now();
 +      clock_.SetPlaying(false);
 +      SendCommand(kRecover, 0);
++    } else if (stalled_audio) {
++      // RATE may be in flight, or LG may have declined recovery. Do not
++      // advance video, and do not claim a hardware pause for PTS mapping.
++      waiting_for_audio_ = true;
++      clock_.SetPlaying(false);
 +    }
 +    if (started_)
 +      Starve();
@@ -503,8 +580,10 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +      } else {
 +        // The hardware kept consuming audio until PAUSE actually ran.
 +        const auto paused_at = now - delay;
-+        prime_.has_audio =
-+            clock_.Until(last_audio_end_) > paused_at - refill_since_;
++        const auto pause_delay = paused_at - refill_since_;
++        prime_.has_audio = clock_.Until(last_audio_end_) > pause_delay;
++        // A long frame can cover the restart with no further video read.
++        prime_.has_video = clock_.Until(last_video_end_) > pause_delay;
 +        refill_since_ = paused_at;
 +      }
 +      return;
@@ -582,7 +661,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      if (clock_.WillChange()) {
        return;
      }
-@@ -814,6 +1141,7 @@
+@@ -814,6 +1181,7 @@
    void Restart() {
      started_ = false;
      clock_.Stop();
@@ -590,7 +669,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      client_->OnError(media::PIPELINE_ERROR_HARDWARE_CONTEXT_RESET);
    }
 
-@@ -822,7 +1150,7 @@
+@@ -822,7 +1190,7 @@
      if (!path || !*path) {
        return false;
      }
@@ -599,7 +678,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      if (fd < 0) {
        return false;
      }
-@@ -842,10 +1170,7 @@
+@@ -842,10 +1210,7 @@
 
    void UseFallback(media::PipelineStatusCallback init_cb) {
      fallback_mode_ = true;
@@ -611,7 +690,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      audio_decoder_.reset();
      if (cdm_) {
        fallback_->SetCdm(cdm_, base::DoNothing());
-@@ -894,11 +1219,114 @@
+@@ -894,11 +1259,114 @@
    // the first play the timeline stands still, or late frames of a paused seek
    // would count as being after the wanted place.
    int64_t PtsMs(base::TimeDelta ts) {
@@ -730,7 +809,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    }
 
    bool Send(uint32_t type,
-@@ -906,41 +1334,58 @@
+@@ -906,41 +1374,58 @@
              size_t alen,
              const void* b,
              size_t blen) {
@@ -816,7 +895,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      return true;
    }
 
-@@ -1017,9 +1462,21 @@
+@@ -1017,9 +1502,21 @@
      }
      // This stream asks for the decoder again, an earlier loss no longer
      // matters.
@@ -838,7 +917,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      start_pts_ = start;
      sent_pts_.clear();
      stream_has_audio_ = paused_audio_muted_ = false;
-@@ -1055,7 +1512,14 @@
+@@ -1055,7 +1552,14 @@
          audio_ && !drop_audio_ ? audio_config_.samples_per_second() : 0;
      o.audio_channels = 2;
      o.start_ms = static_cast<int32_t>(start_pts_.InMilliseconds());
@@ -854,7 +933,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      // The pipeline set the volume before StartPlayingFrom(); a muted page stays
      // muted.
      if (es_audio_) {
-@@ -1097,6 +1561,11 @@
+@@ -1097,6 +1601,11 @@
    void Reopen() {
      audio_anchored_ = false;
      open_wall_ = base::TimeTicks::Now();
@@ -866,7 +945,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      SendOpen();
    }
    void SendPlay(int on) {
-@@ -1117,7 +1586,15 @@
+@@ -1117,7 +1626,15 @@
    void SendClose() {
      uint64_t t[2];
      Token(t);
@@ -883,8 +962,13 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    }
 
    void RequestVideo() {
-@@ -1150,7 +1627,7 @@
-           clock_.HasDataUntil(pending_video_->timestamp());
+@@ -1147,10 +1664,11 @@
+           clock_.HasAllData();
+         } else {
+           pending_video_ = std::move(bufs[0]);
+-          clock_.HasDataUntil(pending_video_->timestamp());
++          clock_.HasDataUntil(pending_video_->timestamp(),
++                              pending_video_->duration());
            // LG's player starts its timeline with the first frame, which a slow
            // server may give late.
 -          if (!sent_first_video_ && !asking_) {
@@ -892,7 +976,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
              open_wall_ = base::TimeTicks::Now();
            }
          }
-@@ -1313,7 +1790,8 @@
+@@ -1313,7 +1831,8 @@
        return;
      }
      const base::TimeDelta end = b->timestamp() + b->duration();
@@ -902,7 +986,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
        auto bus = media::AudioBus::Create(ch, frames);
        b->ReadFrames(frames, 0, 0, bus.get());
        SendPcm(*bus, frames, b->timestamp(), b->timestamp());
-@@ -1349,6 +1827,8 @@
+@@ -1349,6 +1868,8 @@
          return;
        }
        SendPcm(*bus, frames, ts, stretched_);
@@ -911,7 +995,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
        stretched_ += media::AudioTimestampHelper::FramesToTime(frames, rate);
      }
    }
-@@ -1439,9 +1919,12 @@
+@@ -1439,9 +1960,14 @@
    void SendVideo(const media::DecoderBuffer& b) {
      int64_t pts = PtsMs(b.timestamp());
      const uint8_t* p = b.size() ? &*b.begin() : nullptr;
@@ -920,13 +1004,15 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +      return;
      last_video_ts_ = std::max(last_video_ts_, b.timestamp());
 -    sent_first_video_ = true;
++    if (b.duration().is_positive() && !b.duration().is_max())
++      last_video_end_ = std::max(last_video_end_, b.timestamp() + b.duration());
 +    // Even a single reordered frame can resume LG without advancing the
 +    // clock limit. Allow one more pause before HAVE_ENOUGH in that case.
 +    refill_armed_ = true;
      sent_pts_.push_back(b.timestamp());
      if (sent_pts_.size() > 64) {
        sent_pts_.pop_front();
-@@ -1451,13 +1934,40 @@
+@@ -1451,13 +1977,40 @@
      client_->OnStatisticsUpdate(stats_);
    }
 
@@ -972,7 +1058,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      // This video plays without a picture since another one took the TV's only
      // decoder. That one has stopped, so this one gets the decoder back, as
      // after a pause (SetPlaybackRate).
-@@ -1469,17 +1979,11 @@
+@@ -1469,17 +2022,11 @@
        Restart();
        return;
      }
@@ -991,7 +1077,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    }
 
    // The launcher's messages. NOHW: LG's player could not open this stream, so
-@@ -1488,23 +1992,87 @@
+@@ -1488,23 +2035,87 @@
      if (fd_ < 0) {
        return;
      }
@@ -1087,7 +1173,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
          continue;
        }
        if (OldNdlApi()) {
-@@ -1512,12 +2080,9 @@
+@@ -1512,12 +2123,9 @@
        } else {
          g_refused_at[NdlCodec(vcfg_.codec())] = base::TimeTicks::Now();
        }
@@ -1101,7 +1187,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      }
    }
 
-@@ -1551,7 +2116,7 @@
+@@ -1551,7 +2159,7 @@
        es_queue_.pop_front();
      }
      if (stream_has_audio_ || !paused_audio_ || drop_audio_ ||
@@ -1110,7 +1196,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
        return;
      }
      const base::TimeDelta len = lead_;
-@@ -1568,6 +2133,8 @@
+@@ -1568,6 +2176,8 @@
            break;
          }
          SendEsAudio(*b);
@@ -1119,7 +1205,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
        }
        last_audio_end_ = end;
      } else {
-@@ -1599,70 +2166,108 @@
+@@ -1599,71 +2209,127 @@
    }
 
    void Pump() {
@@ -1177,9 +1263,27 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +        HaveEnough();
 +      return;
 +    }
-+    if (refill_since_.is_null() && playing_ && !pending_video_ &&
-+        !video_eos_ && clock_.AtLimit()) {
-+      CheckUnderflow();
++    if (refill_since_.is_null() && playing_) {
++      const bool waiting_video = video_read_pending_ && !video_eos_ && !pending_video_;
++      const auto video_end = std::max(last_video_ts_, last_video_end_);
++      // Audio already fed to LG remains playable after our queue drains.
++      if (waiting_video && audio_ && !drop_audio_ && !sent_pts_.empty())
++        clock_.FollowAudio(last_audio_end_, video_end);
++      // An outstanding audio read is normal while buffered audio is playing.
++      // Stop when it runs out, even with video still arriving.
++      const bool stalled_audio =
++          audio_read_pending_ && !audio_eos_ && !drop_audio_ && !AudioQueued() &&
++          last_audio_end_ > start_ts_ && now >= last_audio_end_ &&
++          (pending_video_ || video_eos_ || video_end > last_audio_end_);
++      if (stalled_audio || (waiting_video && clock_.AtLimit()))
++        CheckUnderflow(stalled_audio);
++    }
++    if (waiting_for_audio_) {
++      RequestAudio();
++      if (!AudioQueued() && !audio_eos_ && !drop_audio_)
++        return;
++      waiting_for_audio_ = false;
++      clock_.SetPlaying(playing_);
 +    }
 +    const bool priming = !refill_since_.is_null();
 +    if (!started_ || (priming && !CanPrime()))
@@ -1254,11 +1358,13 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      if (!ended_ && video_eos_ && !pending_video_ &&
 -        (!audio_ ||
 -         (audio_eos_ && audio_queue_.empty() && es_queue_.empty())) &&
+-        now >= std::max(last_video_ts_, last_audio_end_)) {
 +        (!audio_ || (audio_eos_ && !AudioQueued())) &&
-         now >= std::max(last_video_ts_, last_audio_end_)) {
++        now >= std::max({last_video_ts_, last_video_end_, last_audio_end_})) {
        ended_ = true;
        client_->OnEnded();
-@@ -1672,6 +2277,7 @@
+     }
+@@ -1672,6 +2338,7 @@
    // The demuxer has run dry during playback: the page shows that it is loading,
    // until data has come without a break for half a second.
    void Starve() {
@@ -1266,7 +1372,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
      if (!have_enough_ && starved_at_.is_null()) {
        return;  // not loaded yet
      }
-@@ -1715,7 +2321,7 @@
+@@ -1715,7 +2382,7 @@
      if (!OldNdlApi()) {
        return pts;
      }
@@ -1275,7 +1381,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
        pace_index_ = 0;
        pace_history_.clear();
      }
-@@ -1765,7 +2371,7 @@
+@@ -1765,7 +2432,7 @@
    raw_ptr<media::DemuxerStream> audio_ = nullptr;
    std::unique_ptr<media::AudioDecoder> audio_decoder_;
    media::AudioDecoderConfig audio_config_;  // the format of the sound sent now
@@ -1284,7 +1390,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    const base::UnguessableToken token_;
    const base::TimeDelta lead_;
    const base::TimeDelta audio_lead_;
-@@ -1783,11 +2389,26 @@
+@@ -1783,11 +2450,26 @@
    gfx::Size natural_size_;
    media::PipelineStatistics stats_;
    int fd_ = -1;
@@ -1313,7 +1419,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    bool video_read_pending_ = false, audio_read_pending_ = false,
         audio_decode_pending_ = false;
    bool audio_changed_ =
-@@ -1796,7 +2417,6 @@
+@@ -1796,7 +2478,6 @@
        false;  // the first audio read since the start has given sound or the end
    base::TimeTicks starved_at_;
    bool ticking_ = false;
@@ -1321,13 +1427,14 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    bool lost_ = false;
    base::TimeTicks free_since_;
    // AskOrOpen
-@@ -1808,6 +2428,41 @@
+@@ -1808,6 +2489,42 @@
    bool preserves_pitch_ = true, render_muted_audio_ = false,
         played_with_engagement_ = false;
    double wanted_speed_ = 1.0;
 +  const bool hardware_refill_ =
 +      !state_->data.refill_failed && EnvInt("CN_NDL_REFILL", 0) == 1;
 +  base::TimeTicks refill_since_;
++  bool waiting_for_audio_ = false;
 +  const bool prime_refill_ = EnvInt("CN_NDL_PRIME", 0) == 1;
 +  struct PrimeTrack {
 +    base::TimeTicks sent;
@@ -1347,7 +1454,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
 +  };
 +  struct Prime {
 +    PrimeTrack video, audio;
-+    bool has_audio = false;  // Already buffered when PAUSE took effect.
++    bool has_audio = false, has_video = false;  // Buffered when PAUSE took effect.
 +    base::TimeTicks ready_since;
 +  } prime_;
 +  bool refill_armed_ = false;
@@ -1363,7 +1470,16 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
    std::unique_ptr<media::AudioRendererAlgorithm>
        stretcher_;              // from the first other speed on
    base::TimeDelta stretched_;  // the sound it has given
-@@ -1839,7 +2494,7 @@
+@@ -1824,7 +2541,7 @@
+   base::TimeDelta start_pts_;
+   bool wall_runs_ = false;
+   MediaClock clock_;
+-  base::TimeDelta start_ts_, last_video_ts_, last_audio_end_;
++  base::TimeDelta start_ts_, last_video_ts_, last_video_end_, last_audio_end_;
+   base::TimeTicks open_wall_;
+   scoped_refptr<media::DecoderBuffer> pending_video_;
+   std::deque<scoped_refptr<media::AudioBuffer>> audio_queue_;
+@@ -1839,7 +2556,7 @@
      media::MediaLog* media_log)
      : fallback_(std::move(fallback)),
        media_log_(media_log),
@@ -1372,7 +1488,7 @@ diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/rendere
  CnNdlRendererFactory::~CnNdlRendererFactory() = default;
 
  // static
-@@ -1864,7 +2519,7 @@
+@@ -1864,7 +2581,7 @@
    }
    return std::make_unique<CnNdlRenderer>(std::move(fallback), media_task_runner,
                                           video_renderer_sink, media_log_,

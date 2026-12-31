@@ -78,6 +78,22 @@ Repeat with just `ndl-prime=off` to isolate the effect of filling the decoder be
 then with just `ndl-refill=off` to compare against playback without hardware pause on starvation.
 Restart the browser for each change. Keep the same clip and speed across runs.
 
+## Checking independent audio and video gaps
+
+From `source/tools/media`, generate the separate tracks and serve them as above.
+
+```sh
+ffmpeg -f lavfi -i testsrc2=s=640x360:r=25:d=8 -c:v libx264 -profile:v main -level 3.1 \
+  -bf 0 -g 100 -sc_threshold 0 -movflags +empty_moov+default_base_moof+frag_keyframe video.mp4
+ffmpeg -i video.mp4 -vf "select='lt(t,4)+gte(t,7)'" -fps_mode vfr -c:v libx264 -profile:v main \
+  -level 3.1 -bf 0 -g 100 -sc_threshold 0 -movflags +empty_moov+default_base_moof+frag_keyframe long.mp4
+ffmpeg -f lavfi -i sine=sample_rate=48000:duration=12 -c:a aac -movflags +empty_moov+default_base_moof audio.mp4
+```
+
+Select **Separate tracks** on the same page. This checks that the playback clock
+uses buffered audio during a short video gap, stops when audio runs out during
+a long frame and ignores late video frames that are already behind playback.
+
 ## Checking a seek with a full video input
 
 On a Linux host with a C compiler, Wayland development headers and `wayland-scanner`,
