@@ -4,6 +4,8 @@
 # sign-in's answer. Back on the first page of such a tab closes it and returns to the page, instead of asking to exit.
 # When a real second window closes (incognito, an extension's window), the other window takes the screen first, and the
 # closed window's empty surface stays until the browser ends: webOS 6 minimizes the window on the screen when it goes.
+# Opening the running app again (from the Home screen) made webOS close and restart it. The launcher now registers with
+# webOS's app manager and passes its message on (SIGUSR1); the window that was on the screen last then asks for it.
 diff --git a/src/chrome/browser/ui/navigator/browser_navigator.cc b/src/chrome/browser/ui/navigator/browser_navigator.cc
 --- a/src/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/src/chrome/browser/ui/navigator/browser_navigator.cc
@@ -61,7 +63,23 @@ diff --git a/src/chrome/browser/ui/views/frame/browser_view.cc b/src/chrome/brow
 diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc
 --- a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc
 +++ b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.cc
-@@ -27,7 +27,9 @@
+@@ -17,6 +17,15 @@
+ 
+ #include "ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h"
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <unistd.h>
++
++#include "base/location.h"
++#include "base/message_loop/message_pump_for_ui.h"
++#include "base/no_destructor.h"
++#include "base/task/current_thread.h"
+ #include "ui/display/screen.h"
+ #include "ui/ozone/platform/wayland/extensions/webos/host/wayland_extensions_webos.h"
+ #include "ui/ozone/platform/wayland/extensions/webos/host/webos_input_manager_wrapper.h"
+@@ -27,10 +36,69 @@
  #include "ui/ozone/platform/wayland/host/surface_group_compositor_wrapper.h"
  #include "ui/ozone/platform/wayland/host/surface_group_wrapper.h"
  #include "ui/ozone/platform/wayland/host/wayland_connection.h"
@@ -71,11 +89,74 @@ diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_
  
  namespace ui {
  
-@@ -38,10 +40,42 @@ WaylandWindowWebos::WaylandWindowWebos(PlatformWindowDelegate* delegate,
++namespace {
++
++// chromium-native (patch 0111): webOS leaves it to a running app to take the
++// screen when it is opened again (from the Home screen). The app's launcher
++// (package/launcher/cnrun.c) gets webOS's message and sends SIGUSR1, and the
++// browser window that was on the screen last asks for it.
++WaylandWindowWebos* g_last_on_screen = nullptr;
++int g_opened_again_pipe = -1;
++
++void OnOpenedAgainSignal(int signal) {
++  const int saved_errno = errno;
++  const char byte = 0;
++  [[maybe_unused]] const ssize_t written =
++      write(g_opened_again_pipe, &byte, sizeof(byte));
++  errno = saved_errno;
++}
++
++class OpenedAgainWatcher : public base::MessagePumpForUI::FdWatcher {
++ public:
++  OpenedAgainWatcher() : controller_(FROM_HERE) {
++    int fds[2];
++    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
++      return;
++    }
++    if (!base::CurrentUIThread::Get()->WatchFileDescriptor(
++            fds[0], /*persistent=*/true, base::MessagePumpForUI::WATCH_READ,
++            &controller_, this)) {
++      close(fds[0]);
++      close(fds[1]);
++      return;
++    }
++    g_opened_again_pipe = fds[1];
++    // The launcher sends nothing before this handler is there (it would end the
++    // browser): it looks at SigCgt in /proc/<pid>/status.
++    struct sigaction action = {};
++    action.sa_handler = &OnOpenedAgainSignal;
++    action.sa_flags = SA_RESTART;
++    sigaction(SIGUSR1, &action, nullptr);
++  }
++
++  // base::MessagePumpForUI::FdWatcher:
++  void OnFileCanReadWithoutBlocking(int fd) override {
++    char bytes[16];
++    while (read(fd, bytes, sizeof(bytes)) > 0) {
++    }
++    if (g_last_on_screen) {
++      g_last_on_screen->RequestScreen();
++    }
++  }
++  void OnFileCanWriteWithoutBlocking(int fd) override {}
++
++ private:
++  base::MessagePumpForUI::FdWatchController controller_;
++};
++
++}  // namespace
++
+ WaylandWindowWebos::WaylandWindowWebos(PlatformWindowDelegate* delegate,
+                                        WaylandConnection* connection,
+                                        WaylandExtensionsWebos* webos_extensions)
+@@ -38,10 +106,51 @@ WaylandWindowWebos::WaylandWindowWebos(PlatformWindowDelegate* delegate,
        webos_extensions_(webos_extensions) {}
  
  WaylandWindowWebos::~WaylandWindowWebos() {
 +  ShowOtherWindow();
++  if (g_last_on_screen == this) {
++    g_last_on_screen = nullptr;
++  }
    // Prevent possible VKB outliving the window
    HideInputPanel();
  };
@@ -105,8 +186,14 @@ diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_
 +    }
 +  }
 +  if (other) {
-+    static_cast<WebosShellSurfaceWrapper*>(other->xdg_toplevel())
-+        ->RequestScreen();
++    g_last_on_screen = other;
++    other->RequestScreen();
++  }
++}
++
++void WaylandWindowWebos::RequestScreen() {
++  if (connection()->extensions()->HasShellObject() && xdg_toplevel()) {
++    static_cast<WebosShellSurfaceWrapper*>(xdg_toplevel())->RequestScreen();
 +    connection()->Flush();
 +  }
 +}
@@ -114,15 +201,29 @@ diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_
  WaylandInputMethodContext* WaylandWindowWebos::GetInputMethodContext() {
    return static_cast<WaylandInputMethodContext*>(
        delegate()->GetInputMethodContext());
+@@ -52,6 +161,11 @@ WaylandExtensionsWebos* WaylandWindowWebos::GetWebosExtensions() {
+ }
+ 
+ void WaylandWindowWebos::HandleStateChanged(PlatformWindowState state) {
++  if (state != PlatformWindowState::kMinimized &&
++      type() == PlatformWindowType::kWindow) {
++    g_last_on_screen = this;
++    static base::NoDestructor<OpenedAgainWatcher> opened_again_watcher;
++  }
+   // TODO(neva): Use `GetLatestRequestedState().window_state`
+   // instead once the window state becomes async. (crbug.com/40276379)
+   auto previous_state = applied_state().window_state;
 diff --git a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h
 --- a/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h
 +++ b/src/ui/ozone/platform/wayland/extensions/webos/host/wayland_window_webos.h
-@@ -79,7 +79,12 @@ class WaylandWindowWebos : public WaylandToplevelWindow {
+@@ -79,7 +79,14 @@ class WaylandWindowWebos : public WaylandToplevelWindow {
    void SetContentsBounds();
    void HandleWindowClose(SurfaceGroupWrapper* surface_group) override;
  
 +  // chromium-native (patch 0111)
 +  void Hide() override;
++  // Asks the compositor to show this window on the whole screen.
++  void RequestScreen();
 +
   private:
 +  void ShowOtherWindow();

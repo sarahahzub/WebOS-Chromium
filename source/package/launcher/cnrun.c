@@ -3182,13 +3182,31 @@ static bool ss_on_request(LSHandle *h, LSMessage *m, void *u) {
   ss_send("luna://com.webos.service.tvpower/power/responseScreenSaverRequest", resp, ss_drop, 0);
   return true;
 }
+// OPENED AGAIN. While the app runs, webOS's app manager (SAM) closes it and starts it from the beginning when it is
+// opened again, from the Home screen for example, unless the app has registered. A registered app gets the message
+// "relaunch" instead, and has to take the screen itself. The guard's luna connection has the app's name, as
+// registerNativeApp needs, so it registers, and passes SAM's messages to the launcher (opened_again) through this pipe.
+// media.opts "reopen=restart" leaves it out.
+static int life_pipe[2] = {-1, -1};
+static bool on_life(LSHandle *h, LSMessage *m, void *u) {
+  (void)h;
+  (void)u;
+  const char *p = ss_text(m);
+  if (!strstr(p, "\"relaunch\"")) {
+    L("app manager: %.200s", p);
+    return true;
+  }
+  if (strlen(p) > 4000) p = "{}";  // at most PIPE_BUF, so that it arrives whole
+  if (write(life_pipe[1], p, strlen(p)) < 0) L("app manager: message lost: %s", strerror(errno));
+  return true;
+}
 static bool ss_on_register(LSHandle *h, LSMessage *m, void *u) {
   const char *p = ss_text(m);
   if (strstr(p, "\"timestamp\"")) return ss_on_request(h, m, u);
   SSL("register reply %.200s", p);
   return true;
 }
-static void screensaver_guard(const char *tdir) {
+static void screensaver_guard(const char *tdir, const char *opts) {
   signal(SIGCHLD, SIG_DFL);
   signal(SIGTERM, SIG_DFL);
   signal(SIGINT, SIG_DFL);
@@ -3260,6 +3278,13 @@ static void screensaver_guard(const char *tdir) {
     }
     ss_err_reset(&e);
   }
+  if (life_pipe[1] >= 0 && !strstr(opts, "reopen=restart")) {
+    if (!ss_send("luna://com.webos.applicationManager/registerNativeApp", "{\"subscribe\":true}", on_life, 1))
+      L("app manager: cannot register, opening the app again starts it anew");
+    ss_sub_ctx = NULL;  // these two are the screen saver's
+    ss_sub_tok = 0;
+  }
+  const int no_saver = strstr(opts, "noss") != NULL;
   char reg[300];
   snprintf(reg, sizeof reg, "{\"subscribe\":true,\"clientName\":\"%s\"}", ss_client);
   int tick = 0, last_why = 0;
@@ -3268,7 +3293,7 @@ static void screensaver_guard(const char *tdir) {
       for (int n = 0; n < 16 && iter(ctx, 0); n++) {
       }
     }
-    if (++tick % 10 == 0) {  // once a second
+    if (++tick % 10 == 0 && !no_saver) {  // once a second
       int why = ss_reason();
       if (why) {
         if (!ss_registered) {
@@ -3507,9 +3532,9 @@ static int restart_wanted(const char *local_state) {
   return yes;
 }
 
-static void relaunch(const char *exe, char **env) {
+static void relaunch(const char *exe, char **env, char *message) {
   char name[] = "bin/run";
-  char *args[] = {name, NULL};  // without the address the app was started with
+  char *args[] = {name, message, NULL};  // without the address the app was started with
   L("relaunch");
   for (int fd = 3; fd < 1024; fd++) close(fd);
   execve(exe, args, env);
@@ -3519,6 +3544,7 @@ static void relaunch(const char *exe, char **env) {
 //   nohw                   no hardware video
 //   gpuprobe, nogpuprobe   GPU report at every start, never
 //   noss                   no screen saver guard
+//   reopen=restart         webOS closes and starts the app when it is opened again (see on_life)
 //   readahead=off          no read-ahead
 //   smp=game               NDL's game-streaming player
 //   smp=ndl                webOS 3.9 and 4: NDL API 1 instead of the direct player
@@ -3716,6 +3742,54 @@ static void catch_signals(void) {
   sigaction(SIGUSR2, &sa, NULL);
 }
 
+// webOS opened the app again (on_life): the message, when the browser has to start again for it.
+static char *open_next;
+
+// Does the browser catch SIGUSR1 (patch 0111: its window asks for the screen)? Before, the signal would end it.
+static int can_show(pid_t browser) {
+  char name[40], line[200];
+  unsigned long long caught = 0;
+  snprintf(name, sizeof name, "/proc/%d/status", (int)browser);
+  FILE *f = fopen(name, "re");
+  while (f && fgets(line, sizeof line, f))
+    if (sscanf(line, "SigCgt: %llx", &caught) == 1) break;
+  if (f) fclose(f);
+  return caught >> (SIGUSR1 - 1) & 1;
+}
+
+// Reads what on_life passed on. A message with an address, or one that comes while the browser quits, needs a new start
+// of the browser, as webOS itself would have done it. Returns 1 if the browser has to end for it.
+static int opened_again(pid_t browser, long age, int quitting) {
+  char m[4097];
+  ssize_t n = read(life_pipe[0], m, sizeof m - 1);
+  if (n <= 0) {
+    if (!n || (errno != EAGAIN && errno != EINTR)) {  // the guard has ended
+      close(life_pipe[0]);
+      life_pipe[0] = -1;
+    }
+    return 0;
+  }
+  m[n] = 0;
+  const char *target = strstr(m, "\"target\"");
+  const char *why = quitting                             ? "while the browser quits"
+                    : target && strstr(target, "\"http") ? "with an address"
+                    : can_show(browser)                  ? NULL
+                    : age > 60                           ? "and the browser has no window"
+                                                         : "";
+  if (!why) {
+    L("opened again: the browser takes the screen");
+    kill(browser, SIGUSR1);
+  } else if (!*why) {
+    L("opened again before the browser has a window");  // which takes the screen when it comes
+  } else {
+    L("opened again %s: new start", why);
+    free(open_next);
+    open_next = strdup(m);
+    return !quitting;
+  }
+  return 0;
+}
+
 // The browser's process, before it is one.
 static void run_browser(pid_t launcher, int ls, int retried, char *script, int argc, char **argv) {
   // The browser ends with the launcher (a crash or a kill). Left running, it has no window (LSM shows only the
@@ -3754,11 +3828,12 @@ static int hurry_quit(const struct timespec *since, pid_t child, int step) {
 }
 
 static int media_seen;  // a renderer has connected
+static int life_ready;  // life_pipe has something to read
 
 // Waits for the renderers and the compositor, and handles what they sent.
 static void serve(int ls) {
-  struct pollfd pf[MAXC + 2];
-  int n = 0, wl_idx = -1, cmap[MAXC + 2];
+  struct pollfd pf[MAXC + 3];
+  int n = 0, wl_idx = -1, cmap[MAXC + 3];
   if (ls >= 0) {
     pf[n].fd = ls;
     pf[n].events = POLLIN;
@@ -3770,6 +3845,11 @@ static void serve(int ls) {
     pf[n].events = POLLIN;
     wl_idx = n;
     cmap[n++] = -2;
+  }
+  if (life_pipe[0] >= 0) {
+    pf[n].fd = life_pipe[0];
+    pf[n].events = POLLIN;
+    cmap[n++] = -3;
   }
   for (int i = 0; i < MAXC; i++)
     if (cl[i].fd >= 0) {
@@ -3784,6 +3864,10 @@ static void serve(int ls) {
   load_watch();
   for (int k = 0; k < n; k++) {
     if (!pf[k].revents) continue;
+    if (cmap[k] == -3) {
+      life_ready = 1;
+      continue;
+    }
     if (cmap[k] == -1) {
       int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
       if (c < 0) continue;
@@ -3960,16 +4044,19 @@ start_browser:
   }
   if (child == 0) run_browser(launcher, ls, retried, script, argc, argv);
   ra_child = child;
+  const long started = mono_s();
   L("chrome wrapper pid %d, media socket %s%s", (int)child, ls >= 0 ? sock : "(off)",
     old_exec() ? ", older memory layout (Linux before 4.1)" : "");
-  // screen saver guard (see screensaver_guard): media.opts "noss" turns it off
-  if (!retried && !strstr(opts, "noss")) {
+  // screen saver guard (see screensaver_guard; media.opts "noss" turns that part off), also for on_life
+  if (!retried && !(strstr(opts, "noss") && strstr(opts, "reopen=restart"))) {
+    if (pipe2(life_pipe, O_CLOEXEC | O_NONBLOCK)) life_pipe[0] = life_pipe[1] = -1;
     ssg = fork();
     if (ssg == 0) {
       if (ls >= 0) close(ls);
-      screensaver_guard(tdir);
+      screensaver_guard(tdir, opts);
       _exit(0);
     }
+    if (life_pipe[1] >= 0) close(life_pipe[1]);
   }
   player_load();
   for (int i = 0; i < MAXC; i++) cl[i].fd = -1;
@@ -4000,6 +4087,14 @@ start_browser:
         find_local_state(child, local_state, sizeof local_state);
       }
     }
+    if (life_ready) {
+      life_ready = 0;
+      if (opened_again(child, mono_s() - started, quit_t.tv_sec != 0)) {
+        kill(child, SIGTERM);
+        term_seen = 1;
+        clock_gettime(CLOCK_MONOTONIC, &quit_t);
+      }
+    }
     if (quit_t.tv_sec) {
       quit_step = hurry_quit(&quit_t, child, quit_step);
       if (quit_step) term_seen = 1;
@@ -4024,6 +4119,7 @@ start_browser:
     }
   }
   stream_close("exit");
+  if (life_pipe[0] >= 0) opened_again(child, 0, 1);  // in the last moment
   if (ssg > 0) {
     kill(ssg, SIGTERM);
     waitpid(ssg, NULL, 0);
@@ -4031,8 +4127,9 @@ start_browser:
   if (ls >= 0) unlink(sock);
   L("chrome exited, status %d", status);
   if (first_env && !closed && !got_term &&
-      ((WIFEXITED(status) && WEXITSTATUS(status) == EXIT_RELAUNCH) || (quit_step && restart_wanted(local_state)))) {
-    relaunch(exe, first_env);
+      ((WIFEXITED(status) && WEXITSTATUS(status) == EXIT_RELAUNCH) || (quit_step && restart_wanted(local_state)) ||
+       open_next)) {
+    relaunch(exe, first_env, open_next);
   }
   struct timespec t1;
   clock_gettime(CLOCK_MONOTONIC, &t1);
