@@ -1,15 +1,19 @@
 # why: The remote's arrows reach the links and controls of a page and find a way out of it.
 # - The search walks the page as it is shown, from the scrolling area the selection is in outwards: areas that scroll by
-#   themselves, shadow DOM, check boxes drawn by their label, tabs and menu entries. It scrolls in useful steps, keeps clear
-#   of headers, cookie bars and what a dialog covers, and tries the next one when the page refuses the focus. The selection
-#   has a clear frame on every page.
+#   themselves, shadow DOM, check boxes drawn by their label, tabs and menu entries. It scrolls in useful steps, keeps
+#   clear of headers, cookie bars and what a dialog covers, and tries the next one when the page refuses the focus. The
+#   selection has a clear frame on every page.
 # - Fields give the arrows back. In a text field Up goes to the page only inside its suggestions; in menus, lists and
-#   tabs only while there is an entry in that direction, on radio buttons never, OK chooses; an arrow leaves edited text when the caret can't move
-#   further; one that the page keeps without any effect goes to spatial navigation at the next press. OK opens the calendar
-#   of a date field, and goes into the text field of a chosen radio button. Games keep their arrows. On a page with a
-#   large video Up and Down leave the player, and Left and Right are the player's only while it is selected.
-# - Pages with overscroll-behavior or snap points: an arrow with nothing left to scroll is handed on instead of counting as
-#   used, so Up reaches the toolbar.
+#   tabs only while there is an entry in that direction, on radio buttons never, OK chooses; an arrow leaves edited text
+#   when the caret can't move further; one that the page keeps without any effect goes to spatial navigation at the next
+#   press. OK opens the calendar of a date field, and goes into the text field of a chosen radio button. Games keep
+#   their arrows.
+# - The player of a large video, in the page and in full screen: Left and Right skip while the player itself is
+#   selected. Down goes to its row of buttons, Left and Right go along the row, Up goes to the progress bar and back to
+#   the player. In full screen the arrows stay in the player, in the page they leave it at the top and bottom. A mouse
+#   movement is sent first, so that hidden buttons are shown.
+# - Pages with overscroll-behavior or snap points: an arrow with nothing left to scroll is handed on instead of counting
+#   as used, so Up reaches the toolbar.
 diff --git a/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc b/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc
 --- a/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc
 +++ b/src/third_party/blink/renderer/core/css/resolver/style_adjuster.cc
@@ -281,7 +285,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
  #include "ui/events/keycodes/dom/keycode_converter.h"
  
  #if BUILDFLAG(IS_NEVA_APPRUNTIME)
-@@ -231,6 +257,539 @@ bool KeyboardEventManager::HandleAccessKey(const WebKeyboardEvent& evt) {
+@@ -231,6 +257,523 @@ bool KeyboardEventManager::HandleAccessKey(const WebKeyboardEvent& evt) {
    return true;
  }
  
@@ -391,8 +395,10 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +          IsAtTopOfTextField(frame, *element)) {
 +        return true;
 +      }
-+      // Down is for suggestions. Without any it changes nothing at all.
-+      leaves_ = idle_ || without_effect_ >= 25;
++      // Down is for suggestions. Without any it changes nothing at all, or only
++      // the page around the field changes, as with a video.
++      const bool closed = key == VKEY_DOWN && HasClosedList(*element);
++      leaves_ = idle_ || without_effect_ >= (closed ? 1 : 25);
 +    } else if (IsA<HTMLBodyElement>(*element) ||
 +               IsA<HTMLHtmlElement>(*element)) {
 +      leaves_ = idle_ && !HasStage(*document_);
@@ -412,12 +418,17 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +    return leaves_;
 +  }
 +
-+  // After the page had it. `kept`: a script called preventDefault().
++  // After the page had it. `kept`: a script called preventDefault(). What a
++  // player does with its arrows says nothing about the rest of the page.
 +  void Sent(const WebKeyboardEvent& event, bool kept) {
 +    if (!element_ || !IsArrow(event)) {
 +      return;
 +    }
-+    unused_ = !kept;
++    const Element* video =
++        SpatialNavigationController::PlayerVideoIn(element_->GetDocument());
++    if (!video || !SpatialNavigationController::IsInPlayer(*element_, *video)) {
++      unused_ = !kept;
++    }
 +    if (!kept) {
 +      return;
 +    }
@@ -611,6 +622,21 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +           element.FastHasAttribute(html_names::kAriaActivedescendantAttr);
 +  }
 +
++  // A field that says it has no suggestions on the screen, or an empty list.
++  static bool HasClosedList(const Element& element) {
++    const AtomicString& ids =
++        element.FastGetAttribute(html_names::kAriaControlsAttr);
++    if (ids.empty()) {
++      return false;
++    }
++    if (element.FastGetAttribute(html_names::kAriaExpandedAttr) == "false") {
++      return true;
++    }
++    const Element* list = element.GetTreeScope().getElementById(ids);
++    return list && list->FastGetAttribute(html_names::kRoleAttr) == "listbox" &&
++           list->textContent().ContainsOnlyWhitespaceOrEmpty();
++  }
++
 +  static float Area(const gfx::Size& size) {
 +    return static_cast<float>(size.width()) * size.height();
 +  }
@@ -636,79 +662,41 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +    return false;
 +  }
 +
-+  // The large video of a page that has more to show than the video. None in
-+  // full screen, and none that stays in place while the page scrolls.
-+  static Element* PageVideo(Document& document) {
-+    if (!document.View() || Fullscreen::FullscreenElementFrom(document)) {
-+      return nullptr;
-+    }
-+    const float quarter = Area(document.View()->Size()) / 4;
-+    for (Element& element : ElementTraversal::DescendantsOf(document)) {
-+      if (!IsA<HTMLVideoElement>(element) || Area(element) <= quarter) {
-+        continue;
-+      }
-+      // A player in a frame: the frame's place in the page.
-+      const Element* placed = &element;
-+      while (const Element* owner = placed->GetDocument().LocalOwner()) {
-+        placed = owner;
-+      }
-+      Document& page = placed->GetDocument();
-+      if (!page.GetFrame()->IsMainFrame()) {
-+        return &element;  // the page around it is another process
-+      }
-+      LocalFrameView* view = page.View();
-+      const ScrollableArea* area = view ? view->GetScrollableArea() : nullptr;
-+      const bool scrolls =
-+          area && area->MaximumScrollOffset().y() * 10 >= view->Size().height();
-+      return scrolls && !IsFixed(*placed) &&
-+                     !Fullscreen::FullscreenElementFrom(page)
-+                 ? &element
-+                 : nullptr;
-+    }
-+    return nullptr;
-+  }
-+
-+  static bool IsFixed(const Element& element) {
-+    for (const LayoutObject* layout = element.GetLayoutObject(); layout;
-+         layout = layout->Container()) {
-+      if (layout->IsFixedPositioned()) {
-+        return true;
-+      }
-+    }
-+    return false;
-+  }
-+
-+  // The video itself, or something in or around it that isn't much larger.
-+  static bool IsInPlayer(Element& element, Element& video) {
-+    const float limit = Area(video) * 2;
-+    for (Element* around = &element;
-+         around && !IsA<HTMLBodyElement>(*around) &&
-+         !IsA<HTMLHtmlElement>(*around) && Area(*around) <= limit;
-+         around = FlatTreeTraversal::ParentElement(*around)) {
-+      if (FlatTreeTraversal::Contains(*around, video)) {
-+        return true;
-+      }
-+    }
-+    return false;
-+  }
-+
-+  // Players take every arrow of the page: to seek and for the volume.
++  // Players take every arrow of the page: to seek and for the volume. They keep
++  // Left and Right while the player itself is selected, not one of its buttons.
 +  bool LeavesPlayer(Element& element, int key) const {
 +    const AtomicString& role = element.FastGetAttribute(html_names::kRoleAttr);
-+    if (IsA<HTMLBodyElement>(element) || IsA<HTMLHtmlElement>(element) ||
-+        IsRootEditableElement(element) || GroupOf(element) ||
-+        role == "slider" || role == "spinbutton" || role == "scrollbar" ||
-+        role == "gridcell" || role == "application" ||
++    if (IsRootEditableElement(element) || GroupOf(element) ||
++        role == "spinbutton" || role == "scrollbar" || role == "gridcell" ||
++        role == "application" ||
 +        (IsA<HTMLFormControlElement>(element) &&
 +         !IsA<HTMLButtonElement>(element))) {
 +      return false;
 +    }
 +    const bool upright = key == VKEY_UP || key == VKEY_DOWN;
-+    if (!upright && !unused_) {
++    const Element* video =
++        SpatialNavigationController::PlayerVideoIn(element.GetDocument());
++    if (!video) {
 +      return false;
 +    }
-+    Element* video = PageVideo(element.GetDocument());
-+    return video && IsInPlayer(element, *video) == upright;
++    if (IsA<HTMLBodyElement>(element) || IsA<HTMLHtmlElement>(element)) {
++      // The player took the button away that was selected.
++      return upright &&
++             Fullscreen::FullscreenElementFrom(element.GetDocument()) &&
++             element.GetDocument()
++                 .GetPage()
++                 ->GetSpatialNavigationController()
++                 .HasSelectedIn(*video);
++    }
++    const bool part =
++        SpatialNavigationController::IsPlayerPart(element, *video);
++    if (role == "slider") {
++      return part && LeavesGroup(element, key);  // also while it is hidden
++    }
++    if (!SpatialNavigationController::IsInPlayer(element, *video)) {
++      return !upright && unused_;
++    }
++    return upright || part;
 +  }
 +
 +  // Which kind of group an entry belongs to.
@@ -812,7 +800,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +  bool kept_ = false;
 +  bool idle_ = false;
 +  bool leaves_ = false;
-+  bool unused_ = false;  // the page didn't keep the last arrow
++  bool unused_ = false;  // the page didn't keep the last arrow, see Sent()
 +};
 +
 +}  // namespace
@@ -821,7 +809,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
  WebInputEventResult KeyboardEventManager::KeyEvent(
      const WebKeyboardEvent& initial_key_event) {
    base::AutoReset<bool> is_handling_key_event(&is_handling_key_event_, true);
-@@ -394,8 +953,31 @@ WebInputEventResult KeyboardEventManager::KeyEvent(
+@@ -394,8 +937,31 @@ WebInputEventResult KeyboardEventManager::KeyEvent(
          node->UpdateHadKeyboardEvent(*event);
        }
  
@@ -855,7 +843,7 @@ diff --git a/src/third_party/blink/renderer/core/input/keyboard_event_manager.cc
          break;
        }
  
-@@ -477,7 +1059,28 @@ void KeyboardEventManager::DefaultKeyboardEventHandler(
+@@ -477,7 +1043,28 @@ void KeyboardEventManager::DefaultKeyboardEventHandler(
        }
      }
  
@@ -939,7 +927,7 @@ diff --git a/src/third_party/blink/renderer/core/input/scroll_manager.cc b/src/t
 diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_controller.cc b/src/third_party/blink/renderer/core/page/spatial_navigation_controller.cc
 --- a/src/third_party/blink/renderer/core/page/spatial_navigation_controller.cc
 +++ b/src/third_party/blink/renderer/core/page/spatial_navigation_controller.cc
-@@ -4,39 +4,71 @@
+@@ -4,39 +4,72 @@
  
  #include "third_party/blink/renderer/core/page/spatial_navigation_controller.h"
  
@@ -970,6 +958,7 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +#include "third_party/blink/renderer/core/frame/local_frame_view.h"
  #include "third_party/blink/renderer/core/frame/settings.h"
  #include "third_party/blink/renderer/core/frame/visual_viewport.h"
++#include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
 +#include "third_party/blink/renderer/core/html/forms/html_button_element.h"
  #include "third_party/blink/renderer/core/html/forms/html_form_control_element.h"
  #include "third_party/blink/renderer/core/html/forms/html_form_element.h"
@@ -1011,7 +1000,7 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
  
  namespace blink {
  
-@@ -164,6 +196,898 @@ static void ConsiderForBestCandidate(SpatialNavigationDirection direction,
+@@ -164,6 +197,1131 @@ static void ConsiderForBestCandidate(SpatialNavigationDirection direction,
  
  }  // namespace
  
@@ -1030,7 +1019,8 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +//  - skips bars that stay in place (headers, cookie notices), and doesn't
 +//  scroll
 +//    what a dialog covers,
-+//  - tries the next candidate when a page refuses the focus.
++//  - tries the next candidate when a page refuses the focus,
++//  - goes through the buttons of a video player, see NextInPlayer().
 +namespace {
 +
 +using Arrow = SpatialNavigationDirection;
@@ -1904,13 +1894,245 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +  return nullptr;
 +}
 +
++float AreaOf(const Element& element) {
++  const LayoutObject* layout = element.GetLayoutObject();
++  return layout ? AreaOf(PhysicalRect(layout->AbsoluteBoundingBoxRect())) : 0;
++}
++
++bool IsFixed(const Element& element, const Element* until) {
++  for (const LayoutObject* layout = element.GetLayoutObject();
++       layout && (!until || layout->GetNode() != until);
++       layout = layout->Container()) {
++    if (layout->IsFixedPositioned()) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// The player: the video with what is just around it, such as a bar with buttons
++// below, or the black at its sides when the video has another shape. In full
++// screen everything there.
++const Element& PlayerAround(const Element& video) {
++  if (const Element* full =
++          Fullscreen::FullscreenElementFrom(video.GetDocument());
++      full && !IsA<HTMLHtmlElement>(*full) && !IsA<HTMLBodyElement>(*full) &&
++      full->GetLayoutObject() && FlatTreeTraversal::Contains(*full, video)) {
++    return *full;
++  }
++  const auto size_of = [](const Element& element) {
++    const LayoutObject* layout = element.GetLayoutObject();
++    return layout ? layout->AbsoluteBoundingBoxRect().size() : gfx::Size();
++  };
++  const gfx::Size inner = size_of(video);
++  const Element* player = &video;
++  for (const Element* around = FlatTreeTraversal::ParentElement(video);
++       around && !inner.IsEmpty() && !IsA<HTMLBodyElement>(*around) &&
++       !IsA<HTMLHtmlElement>(*around);
++       around = FlatTreeTraversal::ParentElement(*around)) {
++    const gfx::Size size = size_of(*around);
++    const float width = static_cast<float>(size.width()) / inner.width();
++    const float height = static_cast<float>(size.height()) / inner.height();
++    if (width * height < 0.9f) {
++      continue;  // what is in it has been taken out of its flow
++    }
++    if (!(width < 3.5f && height < 1.2f) && !(width < 1.2f && height < 1.4f)) {
++      break;
++    }
++    player = around;
++  }
++  return *player;
++}
++
++// Hidden by the player. Not while it is just coming into view.
++bool IsFadedOut(const LayoutObject* layout) {
++  for (; layout; layout = layout->Parent()) {
++    if (layout->Style().Opacity() < 0.05f &&
++        !layout->Style().HasCurrentOpacityAnimation()) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// On its way into the picture, or out of it.
++bool IsSliding(const LayoutObject* layout) {
++  for (; layout; layout = layout->Parent()) {
++    if (layout->Style().HasCurrentTransformRelatedAnimation()) {
++      return true;
++    }
++  }
++  return false;
++}
++
++bool IsPartOf(const Element& element,
++              const Element& player,
++              const Element& video) {
++  return FlatTreeTraversal::Contains(player, element) &&
++         !FlatTreeTraversal::Contains(element, video) &&
++         AreaOf(element) * 4 < AreaOf(player);
++}
++
++bool IsSlider(const Element& element) {
++  const auto* input = DynamicTo<HTMLInputElement>(element);
++  return element.FastGetAttribute(html_names::kRoleAttr) == "slider" ||
++         (input && input->type() == input_type_names::kRange);
++}
++
++// What an arrow selects in a video player. `current` is one of its parts, or
++// null for the player itself. Down goes from the player to the first button of
++// its lowest row, Left and Right go through the row past its sliders, which
++// would keep them, and Up goes to the progress bar. Null: the way out.
++TvItem* NextInPlayer(Page& page,
++                     const HeapVector<Member<TvItem>>& items,
++                     const HeapHashSet<Member<Element>>& refused,
++                     const Element* current,
++                     const LayoutObject* at,
++                     const Element& video,
++                     Arrow arrow,
++                     PhysicalRect from,
++                     float across,
++                     const PhysicalRect& window) {
++  if (!current && arrow != Arrow::kDown) {
++    return nullptr;
++  }
++  const Element& around = PlayerAround(video);
++  const PhysicalRect player =
++      InWindow(*around.GetLayoutObject(), OwnBox(*around.GetLayoutObject()));
++  HeapVector<Member<TvItem>> parts;
++  const auto collect = [&](bool also_faded) {
++    for (const auto& item : items) {
++      if (item->dropped || item->focus == current ||
++          item->kind == TvKind::kClickable || item->kind == TvKind::kScroller ||
++          refused.Contains(item->focus) ||
++          !IsPartOf(*item->focus, around, video)) {
++        continue;
++      }
++      const bool sliding = IsSliding(item->layout);
++      if (sliding || IsFadedOut(item->layout)) {
++        // Some slide it out of the picture as well, and then in again.
++        PhysicalRect near_player = player;
++        near_player.ExpandEdges(item->whole.Height() * 2, LayoutUnit(),
++                                item->whole.Height() * 2, LayoutUnit());
++        if ((also_faded || sliding) &&
++            near_player.Contains(item->whole.Center())) {
++          parts.push_back(item);
++        }
++        continue;
++      }
++      if (!player.Contains(item->whole.Center())) {
++        continue;
++      }
++      if (item->seen.IsEmpty()) {
++        // Outside the window, or cut off by the player for good.
++        PhysicalRect rect = OwnBox(*item->layout);
++        if (!item->layout->MapToVisualRectInAncestorSpace(
++                item->layout->GetDocument().GetLayoutView(), rect) ||
++            rect.IsEmpty()) {
++          continue;
++        }
++      } else {
++        item->see_through = true;  // it may just be fading in
++        if (SightOf(page, *item, window) != TvSight::kSeen) {
++          continue;
++        }
++      }
++      parts.push_back(item);
++    }
++  };
++  // Some players need a moment to show their buttons again.
++  const bool from_faded = current && at && IsFadedOut(at);
++  if (from_faded || (current && at && IsSliding(at))) {
++    from = InWindow(*at, OwnBox(*at));
++    across =
++        (IsVertical(arrow) ? from.Center().left : from.Center().top).ToFloat();
++  }
++  collect(!current || from_faded);
++  if (parts.empty()) {
++    collect(true);
++  }
++
++  if (!current) {
++    const auto in_row = [](const TvItem& a, const TvItem& b) {
++      // Hidden rows may lie partly over each other. They move apart when they
++      // show up.
++      if (IsFadedOut(a.layout) && IsFadedOut(b.layout)) {
++        return a.whole.Y() < b.whole.Bottom() && b.whole.Y() < a.whole.Bottom();
++      }
++      return std::abs((a.whole.Center().top - b.whole.Center().top).ToFloat()) <
++             b.whole.Height().ToFloat() / 2;
++    };
++    TvItem* first = nullptr;
++    TvItem* lowest = nullptr;
++    for (const auto& item : parts) {
++      if (IsSlider(*item->focus) ||
++          item->whole.Center().top <= player.Center().top ||
++          (lowest && item->whole.Center().top <= lowest->whole.Center().top)) {
++        continue;
++      }
++      // Something hidden that stands alone is not the row of buttons.
++      if (!IsFadedOut(item->layout) ||
++          std::ranges::any_of(parts, [&](const auto& other) {
++            return other != item && !IsSlider(*other->focus) &&
++                   in_row(*other, *item);
++          })) {
++        lowest = item;
++      }
++    }
++    for (const auto& item : parts) {
++      if (lowest && !IsSlider(*item->focus) && in_row(*item, *lowest) &&
++          (!first || item->whole.X() < first->whole.X())) {
++        first = item;
++      }
++    }
++    return first;
++  }
++
++  const TvSpan from_span(arrow, from);
++  TvItem* nearest = nullptr;
++  TvItem* progress = nullptr;
++  float least = 0;
++  for (const auto& item : parts) {
++    const bool slider = IsSlider(*item->focus);
++    if (slider &&
++        (!progress || item->whole.Width() > progress->whole.Width())) {
++      progress = item;
++    }
++    const TvSpan span(arrow, item->place);
++    if (!IsVertical(arrow) &&
++        (slider || span.a >= from_span.b || span.b <= from_span.a)) {
++      continue;
++    }
++    if (IsVertical(arrow) && from_faded && IsFadedOut(item->layout) &&
++        item->whole.Y() < from.Bottom() && from.Y() < item->whole.Bottom()) {
++      continue;  // hidden rows that lie over each other, see above
++    }
++    auto distance = DistanceTo(arrow, from, item->place, across, false);
++    if (distance && !IsVertical(arrow) &&
++        std::abs((item->place.Center().top - from.Center().top).ToFloat()) * 2 >
++            std::min(item->place.Height(), from.Height()).ToFloat()) {
++      *distance += player.Width().ToFloat();  // in another row
++    }
++    if (distance && (!nearest || *distance < least)) {
++      nearest = item;
++      least = *distance;
++    }
++  }
++  // A progress bar in the same row, but not from something above it.
++  if (!nearest && progress && arrow == Arrow::kUp && !IsSlider(*current) &&
++      progress->whole.Center().top < from.Bottom()) {
++    return progress;
++  }
++  return nearest;
++}
++
 +}  // namespace
 +#endif  // defined(OS_WEBOS)
 +
  SpatialNavigationController::SpatialNavigationController(Page& page)
      : page_(&page) {
    DCHECK(page_->GetSettings().GetSpatialNavigationEnabled());
-@@ -184,10 +1108,20 @@ bool SpatialNavigationController::HandleArrowKeyboardEvent(
+@@ -184,10 +1342,20 @@ bool SpatialNavigationController::HandleArrowKeyboardEvent(
    if (focused && focused != event->RawTarget()) {
      // SpatNav does not need to handle this arrow key because
      // the webpage had a key-handler that already moved focus.
@@ -1931,7 +2153,7 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
  }
  
  bool SpatialNavigationController::HandleEnterKeyboardEvent(
-@@ -237,6 +1171,13 @@ bool SpatialNavigationController::HandleEscapeKeyboardEvent(
+@@ -237,6 +1405,13 @@ bool SpatialNavigationController::HandleEscapeKeyboardEvent(
  
  void SpatialNavigationController::Trace(Visitor* visitor) const {
    visitor->Trace(page_);
@@ -1945,7 +2167,7 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
  }
  
  bool SpatialNavigationController::Advance(
-@@ -412,7 +1353,11 @@ void SpatialNavigationController::DispatchMouseMoveAt(Element* element) {
+@@ -412,14 +1587,20 @@ void SpatialNavigationController::DispatchMouseMoveAt(Element* element) {
      event_position = RectInViewport(*element).origin();
      event_position.Offset(1, 1);
    }
@@ -1953,16 +2175,126 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +}
  
 +void SpatialNavigationController::DispatchMouseMoveTo(
-+    const gfx::PointF& event_position) {
++    const gfx::PointF& event_position,
++    bool real) {
    // TODO(bokan): Can we get better screen coordinates?
    gfx::PointF event_position_screen = event_position;
    int click_count = 0;
-@@ -490,4 +1435,484 @@ Element* SpatialNavigationController::GetFocusedElement() const {
+   WebMouseEvent fake_mouse_move_event(
+       WebInputEvent::Type::kMouseMove, event_position, event_position_screen,
+       WebPointerProperties::Button::kNoButton, click_count,
+-      WebInputEvent::kRelativeMotionEvent, base::TimeTicks::Now());
++      real ? WebInputEvent::kNoModifiers : WebInputEvent::kRelativeMotionEvent,
++      base::TimeTicks::Now());
+   Vector<WebMouseEvent> coalesced_events, predicted_events;
+ 
+   DCHECK(IsA<LocalFrame>(page_->MainFrame()));
+@@ -490,4 +1671,617 @@ Element* SpatialNavigationController::GetFocusedElement() const {
    return frame->GetDocument()->FocusedElement();
  }
  
 +#if defined(OS_WEBOS)
++// static
++Element* SpatialNavigationController::PlayerVideoIn(Document& document) {
++  if (!document.View()) {
++    return nullptr;
++  }
++  const Element* full = Fullscreen::FullscreenElementFrom(document);
++  const gfx::Size size = document.View()->Size();
++  const float quarter = static_cast<float>(size.width()) * size.height() / 4;
++  for (Element& element : ElementTraversal::DescendantsOf(document)) {
++    if (!IsA<HTMLVideoElement>(element) || AreaOf(element) <= quarter) {
++      continue;
++    }
++    if (full) {
++      if (full == &element || !FlatTreeTraversal::Contains(*full, element)) {
++        continue;
++      }
++      return IsFixed(element, full) ? nullptr : &element;
++    }
++    // A player in a frame: the frame's place in the page.
++    const Element* placed = &element;
++    while (const Element* owner = placed->GetDocument().LocalOwner()) {
++      placed = owner;
++    }
++    Document& page = placed->GetDocument();
++    if (!page.GetFrame()->IsMainFrame()) {
++      return &element;  // the page around it is another process
++    }
++    LocalFrameView* view = page.View();
++    const ScrollableArea* area = view ? view->GetScrollableArea() : nullptr;
++    const bool scrolls =
++        area && area->MaximumScrollOffset().y() * 10 >= view->Size().height();
++    return scrolls && !IsFixed(*placed, nullptr) &&
++                   !Fullscreen::FullscreenElementFrom(page)
++               ? &element
++               : nullptr;
++  }
++  return nullptr;
++}
++
++// static
++bool SpatialNavigationController::IsInPlayer(const Element& element,
++                                             const Element& video) {
++  return FlatTreeTraversal::Contains(PlayerAround(video), element);
++}
++
++// static
++bool SpatialNavigationController::IsPlayerPart(const Element& element,
++                                               const Element& video) {
++  return IsPartOf(element, PlayerAround(video), video);
++}
++
++bool SpatialNavigationController::HasSelectedIn(const Element& video) const {
++  return tv_selected_ && tv_document_ == &video.GetDocument() &&
++         IsInPlayer(*tv_selected_, video);
++}
++
++Element* SpatialNavigationController::PlayerVideoForTv() {
++  Node* start = StartingNode();
++  if (!start || !IsA<LocalFrame>(page_->MainFrame())) {
++    return nullptr;
++  }
++  Element* video = PlayerVideoIn(start->GetDocument());
++  if (!video) {
++    return nullptr;
++  }
++  const Element* current = SelectedAt(start);
++  return (current ? IsInPlayer(*current, *video)
++                  : !!Fullscreen::FullscreenElementFrom(start->GetDocument()))
++             ? video
++             : nullptr;
++}
++
++// Players hide their buttons after a while, until the pointer moves.
++void SpatialNavigationController::WakePlayerForTv(const Element& video) {
++  const Element* current = SelectedAt(StartingNode());
++  const LayoutObject* layout = current && IsPlayerPart(*current, video)
++                                   ? current->GetLayoutObject()
++                                   : video.GetLayoutObject();
++  if (!layout) {
++    return;
++  }
++  const PhysicalRect box = InWindow(*layout, OwnBox(*layout));
++  // Away and back: pages ignore a movement to the place they saw the pointer at
++  // last, and they see it in whole CSS pixels.
++  const gfx::PointF place(box.Center().left.ToFloat(),
++                          box.Center().top.ToFloat());
++  for (const float step : {8.f, 0.f}) {
++    auto* frame = DynamicTo<LocalFrame>(page_->MainFrame());
++    if (!frame || !frame->View()) {
++      return;
++    }
++    DispatchMouseMoveTo(gfx::PointF(place.x() + step, place.y()), true);
++  }
++}
++
 +bool SpatialNavigationController::AdvanceForTv(Arrow arrow) {
++  bool full_screen = false;
++  if (Element* video = PlayerVideoForTv()) {
++    full_screen = !!Fullscreen::FullscreenElementFrom(video->GetDocument());
++    WakePlayerForTv(*video);
++  }
 +  // A page may refuse the focus or send it back. Its scripts ran then, so the
 +  // search starts again without that element.
 +  HeapHashSet<Member<Element>> refused;
@@ -1971,12 +2303,12 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +      case TvResult::kMoved:
 +        return true;
 +      case TvResult::kNothing:
-+        return false;
++        return full_screen;  // the toolbar isn't there
 +      case TvResult::kRefused:
 +        break;
 +    }
 +  }
-+  return false;
++  return full_screen;
 +}
 +
 +SpatialNavigationController::TvResult SpatialNavigationController::SearchForTv(
@@ -2076,21 +2408,46 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +    return TvResult::kMoved;
 +  };
 +
++  const Element* const video = PlayerVideoForTv();
++  const bool part = video && current && IsPlayerPart(*current, *video);
++
 +  // Something covers the page and the selection is behind it: whatever is
 +  // nearest in front.
-+  if (at && placed && !IsOpen(*page_, *page_area, window, window)) {
++  if (at && placed && !(part && IsFadedOut(at)) &&
++      !IsOpen(*page_, *page_area, window, window)) {
 +    auto* mine = MakeGarbageCollected<TvItem>();
 +    mine->focus = current;
 +    mine->box = at->GetNode() ? DynamicTo<Element>(at->GetNode()) : nullptr;
 +    if (!mine->box) {
 +      mine->box = current;
 +    }
-+    mine->see_through = see_through;
++    mine->see_through = see_through || part;
 +    mine->seen = from;
 +    if (SightOf(*page_, *mine, window) == TvSight::kCovered) {
 +      if (const TvItem* item =
 +              NearestInFront(*page_, items, refused, current, from, window)) {
 +        return select(*item);
++      }
++    }
++  }
++
++  if (video) {
++    if (const TvItem* item =
++            NextInPlayer(*page_, items, refused, part ? current : nullptr, at,
++                         *video, arrow, from, across, window)) {
++      return select(*item);
++    }
++    // From the top of its buttons back to the player itself.
++    for (Element* around = part && arrow == Arrow::kUp ? current : nullptr;
++         around && IsInPlayer(*around, *video);
++         around = FlatTreeTraversal::ParentElement(*around)) {
++      if (FlatTreeTraversal::Contains(*around, *video) &&
++          !refused.Contains(around) && around->IsFocusable()) {
++        if (!SelectForTv(around, around, window)) {
++          refused.insert(around);
++          return TvResult::kRefused;
++        }
++        return TvResult::kMoved;
 +      }
 +    }
 +  }
@@ -2321,7 +2678,12 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +  tv_scrolled_ = nullptr;
 +  tv_selected_ = now;
 +  tv_document_ = &now->GetDocument();
-+  tv_frame_ = shown;
++  // Not around the whole picture in full screen.
++  const Element* video = Fullscreen::FullscreenElementFrom(now->GetDocument())
++                             ? PlayerVideoIn(now->GetDocument())
++                             : nullptr;
++  tv_frame_ =
++      video && FlatTreeTraversal::Contains(*now, *video) ? nullptr : shown;
 +  tv_frame_inside_ = false;
 +  other_tv_frame_ = shown != now;
 +  if (layout) {
@@ -2423,6 +2785,9 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +  if (tv_selected_ && tv_selected_->IsFocused() && tv_frame_) {
 +    return tv_frame_ == &element;
 +  }
++  if (tv_selected_ == &element && !tv_frame_) {
++    return false;
++  }
 +  // The page moved the focus after a key, as menus and lists do.
 +  // Not what only contains it: a shadow host counts as focused, too.
 +  return element.GetDocument().FocusedElement() == &element &&
@@ -2460,7 +2825,7 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
  
  namespace blink {
  
-@@ -33,7 +38,35 @@ class CORE_EXPORT SpatialNavigationController final
+@@ -33,7 +38,48 @@ class CORE_EXPORT SpatialNavigationController final
  
    void Trace(Visitor*) const;
  
@@ -2476,6 +2841,16 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +  // The radio button a custom element is made of, if there is exactly one in
 +  // its shadow tree.
 +  static Element* RadioButtonIn(const Element&);
++  // The large video of a page that has more to show than the video, or of a
++  // player in full screen. None if the video stays in place while the page
++  // scrolls: those are apps that use the arrows themselves.
++  static Element* PlayerVideoIn(Document&);
++  // The video itself, or something in the player around it.
++  static bool IsInPlayer(const Element&, const Element& video);
++  // Something in the player: a button, a slider. Not what is around the video.
++  static bool IsPlayerPart(const Element&, const Element& video);
++  // The remote's arrows have last selected something in the player.
++  bool HasSelectedIn(const Element& video) const;
 +#endif
 +
   private:
@@ -2484,6 +2859,9 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
 +
 +  // The search for the remote's arrows, used instead of Advance().
 +  bool AdvanceForTv(SpatialNavigationDirection);
++  // The video whose player the selection is in, if any.
++  Element* PlayerVideoForTv();
++  void WakePlayerForTv(const Element& video);
 +  TvResult SearchForTv(SpatialNavigationDirection,
 +                       HeapHashSet<Member<Element>>& refused);
 +  bool ScrollForTv(const LayoutBox& area,
@@ -2496,15 +2874,17 @@ diff --git a/src/third_party/blink/renderer/core/page/spatial_navigation_control
    // Entry-point into SpatialNavigation advancement. Will return true if an
    // action (moving interest or scrolling), false otherwise.
    bool Advance(SpatialNavigationDirection direction);
-@@ -75,6 +108,7 @@ class CORE_EXPORT SpatialNavigationController final
+@@ -75,6 +121,9 @@ class CORE_EXPORT SpatialNavigationController final
    // we dispatch a mouse event outside of the page to simulate the pointer
    // leaving the page (and clearing hover, producing mouse leave).
    void DispatchMouseMoveAt(Element* element);
-+  void DispatchMouseMoveTo(const gfx::PointF& event_position);
++  // With `real` the page gets it as a movement, too, not only as hover state.
++  void DispatchMouseMoveTo(const gfx::PointF& event_position,
++                           bool real = false);
  
    // Returns true if the element should be considered for navigation.
    bool IsValidCandidate(const Element* element) const;
-@@ -86,6 +120,23 @@ class CORE_EXPORT SpatialNavigationController final
+@@ -86,6 +135,23 @@ class CORE_EXPORT SpatialNavigationController final
    Element* GetFocusedElement() const;
  
    Member<Page> page_;
